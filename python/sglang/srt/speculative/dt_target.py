@@ -874,6 +874,7 @@ class DTTargetController:
         self._rdma_endpoint = None
         self._ibgda_pending = False
         self._ibgda_uid = b""
+        self._ibgda_next_fetch_ns = 0
         # A failed direct-GPU-source shutdown is not an ordinary close.  Until
         # every remote read is acknowledged, the pool remains the owner of its
         # exported allocation, producer events, and active leases.  Latch the
@@ -1021,14 +1022,6 @@ class DTTargetController:
                         device_index=owner.device.index,
                         on_landed_push=self._consume_remote_source_proof,
                     )
-                    from sglang.srt.speculative import dt_ring_ibgda
-
-                    # Export rank of a cross-host Target with a feature pool:
-                    # joins the IBGDA team once its Drafts connected (poll).
-                    self._ibgda_pending = (
-                        self._feature_source_pool is not None
-                        and dt_ring_ibgda.is_member(self.instance_id)
-                    )
                     self._host_tcp_server = HostTcpServer("0.0.0.0", dt_tcp_port)
                     self._host_tcp_server.register_handler(
                         MSG_RDMA_CONNECT, self._rdma_endpoint.handle_connect
@@ -1036,9 +1029,12 @@ class DTTargetController:
                     self._host_tcp_server.register_handler(
                         MSG_RDMA_READY, self._rdma_endpoint.handle_ready
                     )
-                    if self._ibgda_pending:
-                        from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID
+                    from sglang.srt.speculative import dt_ring_ibgda
+                    from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID
 
+                    dt_ring_ibgda.require_member(self.instance_id)
+                    if dt_ring_ibgda.is_member(self.instance_id):
+                        # The team's unique-id rendezvous (DT_IBGDA_UID_AT).
                         self._host_tcp_server.register_handler(
                             MSG_IBGDA_UID, self._handle_ibgda_uid
                         )
@@ -1049,6 +1045,14 @@ class DTTargetController:
                         dt_host_addr or "<unset>",
                         self._rdma_endpoint.device.name,
                     )
+                from sglang.srt.speculative import dt_ring_ibgda
+
+                # Export rank with a feature pool in the IBGDA team (issue
+                # #376): joins from ready_sync once its peers are up.
+                self._ibgda_pending = (
+                    self._feature_source_pool is not None
+                    and dt_ring_ibgda.is_member(self.instance_id)
+                )
                 self._client.register_target(
                     timeout_s=self.server_args.draft_target_registration_timeout_s
                 )
@@ -3505,22 +3509,30 @@ class DTTargetController:
 
     def _maybe_init_ibgda(self) -> None:
         """Join the IBGDA team (issue #376) once every team Draft connected
-        its verbs ring leg: the collective init then meets every member
-        within seconds (see dt_ring_ibgda)."""
+        its verbs ring leg (a pad member at once) and PE 0's unique id is
+        out: the collective init then meets every member within seconds
+        (see dt_ring_ibgda)."""
 
         from sglang.srt.speculative import dt_ring_ibgda
+        from sglang.srt.speculative.dt_rdma import closest_ib_device
 
         rdma = self._rdma_endpoint
-        if not self._ibgda_uid or dt_ring_ibgda.pending_peers(
-            self.instance_id, rdma.ring_connected_drafts()
-        ):
+        connected = rdma.ring_connected_drafts() if rdma is not None else set()
+        if dt_ring_ibgda.pending_peers(self.instance_id, connected):
             return
+        device = self._feature_source_pool.device_index
+        hca = rdma.device.name if rdma is not None else closest_ib_device(device)
+        if not self._ibgda_uid:
+            now_ns = time.monotonic_ns()
+            if now_ns < self._ibgda_next_fetch_ns:
+                return
+            self._ibgda_next_fetch_ns = now_ns + 500_000_000
+            self._ibgda_uid = dt_ring_ibgda.obtain_uid(self.instance_id, hca)
+            if not self._ibgda_uid:
+                return
         self._ibgda_pending = False
         dt_ring_ibgda.init_team(
-            instance_id=self.instance_id,
-            device=self._feature_source_pool.device_index,
-            hca=rdma.device.name,
-            uid=self._ibgda_uid,
+            instance_id=self.instance_id, device=device, hca=hca, uid=self._ibgda_uid
         )
 
     def _handle_ibgda_uid(self, _header: dict, payload: bytes) -> tuple[dict, bytes]:
@@ -9981,6 +9993,12 @@ class DTTargetController:
 
         if draft_session_id in self._ring_revoked_sessions:
             return
+        if draft_session_id in getattr(self, "_ring_publishers", {}):
+            # The pair's IBGDA ring has records whose read proof and
+            # fallback ride this session (issue #376): fail-stop.
+            raise RuntimeError(
+                f"verbs ring of IBGDA pair {draft_session_id} failed; fail-stop"
+            )
         ring_quiescent = True
         if getattr(writer, "is_remote", False):
             rdma = getattr(self, "_rdma_endpoint", None)

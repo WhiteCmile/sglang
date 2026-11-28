@@ -3170,6 +3170,7 @@ class FlashMTPDraftEngine:
         from sglang.srt.speculative import dt_ring_ibgda
         from sglang.srt.speculative.dt_rdma import _index, closest_ib_device
 
+        dt_ring_ibgda.require_member(self.instance_id)
         if not dt_ring_ibgda.is_member(self.instance_id) or dt_ring_ibgda.team():
             return
         remotes = self._remote_ring_endpoints
@@ -3179,14 +3180,7 @@ class FlashMTPDraftEngine:
             return
         index = _index(self._canonical_draft_device(self.device))
         hca = closest_ib_device(index)
-        uid = dt_ring_ibgda.share_uid(
-            self.instance_id,
-            hca,
-            [
-                self._remote_targets[remote.target_instance_id]
-                for remote in remotes.values()
-            ],
-        )
+        uid = dt_ring_ibgda.wait_uid(self.instance_id, hca)
         ibgda = dt_ring_ibgda.init_team(
             instance_id=self.instance_id, device=index, hca=hca, uid=uid
         )

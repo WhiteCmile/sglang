@@ -13,13 +13,15 @@ rings of a pair never carry the same wave, and each ring keeps one transport
 for its whole life.
 
 Team (premise P1: fixed at launch, no dynamic join): every Draft and every
-Target export rank that has a cross-host pair, listed by the launcher in
-``DT_IBGDA_TEAM`` (``name:role,...``, PE order, Drafts first).  PE 0 (a
-Draft) creates the UID bootstrap's unique id once its verbs ring to every
-team Target is open and deposits it at every team Target over ``dt_host_tcp``
-(``MSG_IBGDA_UID``); the other Drafts fetch it from a Target.  A Target joins
-once it holds the id and every team Draft connected its verbs ring leg, so
-all members enter the collective init within seconds of each other.
+Target export rank that has a cross-host pair, plus idle "pad" Targets
+(NVSHMEM requires the same PE count on every host), listed by the launcher
+in ``DT_IBGDA_TEAM`` (``name:role,...``, PE order; dt_launcher.topology
+``ibgda_team_env``).  PE 0 creates the UID bootstrap's unique id once it is
+ready and deposits it at the rendezvous Target ``DT_IBGDA_UID_AT`` over
+``dt_host_tcp`` (``MSG_IBGDA_UID``); every other member fetches it there.  A
+Draft joins once its verbs ring to every team Target is open, a Target once
+every team Draft connected its ring leg, a pad at once, so all members enter
+the collective init within seconds of each other.
 
 Memory: the symmetric heap is host memory (``NVSHMEM_HEAP_KIND=SYSMEM``; see
 the .cu header for the measurements behind it).  Every PE allocates the same
@@ -129,17 +131,19 @@ def _team_spec() -> list[tuple[str, str]]:
 
 
 def is_member(instance_id: str) -> bool:
-    """Whether this cross-host process joins the team (flag on)."""
+    """Whether this process joins the team (flag on)."""
 
-    if not REMOTE_IBGDA:
-        return False
-    members = _team_spec()
-    if not members:
+    return REMOTE_IBGDA and any(name == instance_id for name, _ in _team_spec())
+
+
+def require_member(instance_id: str) -> None:
+    """A process with a cross-host pair must be a member under the flag."""
+
+    if REMOTE_IBGDA and not is_member(instance_id):
         raise RuntimeError(
-            "DT_TARGET_REMOTE_IBGDA=1 needs the launcher's DT_IBGDA_TEAM "
-            "(a cross-host topology)"
+            f"DT_TARGET_REMOTE_IBGDA=1: cross-host {instance_id} is not in the "
+            "launcher's IBGDA team (dt_launcher.topology.ibgda_team_env)"
         )
-    return any(name == instance_id for name, _ in members)
 
 
 def _region_bytes() -> int:
@@ -183,6 +187,8 @@ def _library(hca: str):
     lib.ib_push.restype = i32
     lib.ib_dest_put.argtypes = [i64] * 5
     lib.ib_dest_put.restype = i32
+    lib.ib_device_alloc.argtypes = [i64]
+    lib.ib_device_alloc.restype = i64
     lib.ib_dest_image_bytes.argtypes = []
     lib.ib_dest_image_bytes.restype = i32
     if lib.ib_dest_image_bytes() != V2_DEST_META_OFFSET + 8:
@@ -191,52 +197,38 @@ def _library(hca: str):
     return lib
 
 
-def is_root(instance_id: str) -> bool:
-    members = _team_spec()
-    if members[0][1] != "draft":
-        raise DirectRingError("the IBGDA team's PE 0 must be a Draft")
-    return members[0][0] == instance_id
+def _uid_request(payload: bytes = b"") -> bytes:
+    from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID, HostTcpConnection
+
+    host, port = os.environ["DT_IBGDA_UID_AT"].rsplit(":", 1)
+    conn = HostTcpConnection(host, int(port), _UID_TIMEOUT_S)
+    try:
+        return bytes(conn.request(MSG_IBGDA_UID, {}, payload)[1])
+    finally:
+        conn.close()
 
 
-def create_uid(hca: str) -> bytes:
-    """PE 0: the team's unique id (starts the bootstrap root listener)."""
+def obtain_uid(instance_id: str, hca: str) -> bytes:
+    """The team's unique id, or b"" while PE 0 has not deposited it yet.
+    PE 0 creates it (starting the bootstrap root) and deposits it."""
 
+    if _team_spec()[0][0] != instance_id:
+        return _uid_request()
     lib = _library(hca)
     uid = ctypes.create_string_buffer(lib.ib_uid_bytes())
     if lib.ib_uid(uid):
         raise DirectRingError("NVSHMEM unique id creation failed")
+    _uid_request(uid.raw)
     return uid.raw
 
 
-def share_uid(instance_id: str, hca: str, targets: list[tuple[str, int]]) -> bytes:
-    """A Draft's unique id: PE 0 creates it and deposits it at every team
-    Target's ``dt_host_tcp`` server; another Draft polls a Target until PE 0
-    deposited it.  ``targets``: (host, port) of every team Target."""
-
-    from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID, HostTcpConnection
-
-    if is_root(instance_id):
-        uid = create_uid(hca)
-        for host, port in targets:
-            conn = HostTcpConnection(host, port, _UID_TIMEOUT_S)
-            try:
-                conn.request(MSG_IBGDA_UID, {}, uid)
-            finally:
-                conn.close()
-        return uid
-    host, port = targets[0]
-    conn = HostTcpConnection(host, port, _UID_TIMEOUT_S)
+def wait_uid(instance_id: str, hca: str) -> bytes:
     deadline = time.monotonic() + _UID_TIMEOUT_S
-    try:
-        while True:
-            _header, uid = conn.request(MSG_IBGDA_UID, {})
-            if uid:
-                return bytes(uid)
-            if time.monotonic() > deadline:
-                raise DirectRingError("IBGDA team: PE 0 never deposited the unique id")
-            time.sleep(0.5)
-    finally:
-        conn.close()
+    while not (uid := obtain_uid(instance_id, hca)):
+        if time.monotonic() > deadline:
+            raise DirectRingError("IBGDA team: PE 0 never deposited the unique id")
+        time.sleep(0.5)
+    return uid
 
 
 class IbgdaTeam:
@@ -288,6 +280,14 @@ class IbgdaTeam:
         if self._lib.ib_register(address, nbytes):
             raise DirectRingError("NVSHMEM buffer registration failed")
 
+    def device_buffer(self, nbytes: int) -> int:
+        """A registered device buffer for put sources (lives until exit)."""
+
+        address = int(self._lib.ib_device_alloc(nbytes))
+        if not address:
+            raise DirectRingError("IBGDA device buffer allocation failed")
+        return address
+
 
 _TEAM: IbgdaTeam | None = None
 
@@ -308,8 +308,10 @@ def pending_peers(instance_id: str, peers_up) -> bool:
     init: a Target pairs with every team Draft, a Draft with every team
     Target (``peers_up``: the peer instance ids that are up)."""
 
-    roles = dict(_team_spec())
-    peer_role = "draft" if roles[instance_id] == "target" else "target"
+    role = dict(_team_spec())[instance_id]
+    if role == "pad":
+        return False
+    peer_role = "draft" if role == "target" else "target"
     return any(
         role == peer_role and name not in peers_up for name, role in _team_spec()
     )
@@ -457,17 +459,11 @@ class IbgdaRingPublisher(RingGpuPublisher):
 
     def __init__(self, writer: IbgdaRingWriter, *, pool, **kwargs) -> None:
         super().__init__(writer, runtime=pool._runtime, device=pool._storage.get_device(), **kwargs)
-        import torch
-
         ibgda = writer._team
         storage = pool._storage
         # Put sources: the pool rows and the per-entry remote record images.
         ibgda.register(storage.data_ptr(), storage.nbytes)
-        self._images = torch.empty(
-            writer.capacity * ENTRY_BYTES, dtype=torch.uint8, device=storage.device
-        )
-        ibgda.register(self._images.data_ptr(), self._images.nbytes)
-        self._images_dev = self._images.data_ptr()
+        self._images_dev = ibgda.device_buffer(writer.capacity * ENTRY_BYTES)
         # Record source offsets are relative to the pool's IPC allocation.
         self._source_base = storage.data_ptr() - pool.allocation_offset
 
@@ -510,9 +506,6 @@ class IbgdaRingPublisher(RingGpuPublisher):
         if rc:
             raise DirectRingError(f"IBGDA push launch failed: rc={rc}")
 
-    def close(self) -> None:
-        # The images stay allocated: NVSHMEM keeps them registered until exit.
-        super().close()
 
 
 class DraftIbgdaRing(DraftRingEndpoint):

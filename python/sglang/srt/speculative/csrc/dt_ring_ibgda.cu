@@ -192,6 +192,14 @@ int ib_push(int64_t stream, int64_t mirror, int64_t capacity, int64_t seq,
   return (int)cudaGetLastError();
 }
 
+// cudaMalloc + register: a put source that lives until process exit.
+int64_t ib_device_alloc(int64_t bytes) {
+  void* p = nullptr;
+  if (cudaMalloc(&p, (size_t)bytes) != cudaSuccess) return 0;
+  if (nvshmemx_buffer_register(p, (size_t)bytes) != 0) return 0;
+  return (int64_t)p;
+}
+
 int ib_dest_put(int64_t stream, int64_t image_host, int64_t remote, int64_t seq,
                 int64_t pe) {
   DestImage image;
