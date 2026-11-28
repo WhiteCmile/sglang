@@ -3500,8 +3500,6 @@ class DTTargetController:
         batch_result.dt_dflash_release_ns = time.monotonic_ns() - phase_started_ns
 
     def poll(self, *, overlap_result=None) -> None:
-        if getattr(self, "_ibgda_pending", False):
-            self._maybe_init_ibgda()
         self.ready_sync(overlap_result=overlap_result)
         self.control_phase()
 
@@ -3539,6 +3537,8 @@ class DTTargetController:
         marks READY before the TP exchange; Coordinator I/O and cleanup wait
         for the post-launch control_phase().  With the flag off this is the
         whole poll, exactly as before."""
+        if getattr(self, "_ibgda_pending", False):
+            self._maybe_init_ibgda()
         poll_entered_ns = time.monotonic_ns()
         if self._profile_verify_observation:
             self._poll_target_gpu_observations()

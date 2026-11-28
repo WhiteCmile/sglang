@@ -457,16 +457,17 @@ class IbgdaRingPublisher(RingGpuPublisher):
 
     def __init__(self, writer: IbgdaRingWriter, *, pool, **kwargs) -> None:
         super().__init__(writer, runtime=pool._runtime, device=pool._storage.get_device(), **kwargs)
+        import torch
+
         ibgda = writer._team
         storage = pool._storage
-        # Put sources: the pool rows, the mirror (record images are built
-        # from it) and the per-entry remote images.
+        # Put sources: the pool rows and the per-entry remote record images.
         ibgda.register(storage.data_ptr(), storage.nbytes)
-        ibgda.register(writer._ring.host_address, writer._ring.total_bytes)
-        self._images_host, self._images_dev = self._ext.staging_alloc(
-            writer.capacity * ENTRY_BYTES
+        self._images = torch.empty(
+            writer.capacity * ENTRY_BYTES, dtype=torch.uint8, device=storage.device
         )
-        ibgda.register(self._images_host, writer.capacity * ENTRY_BYTES)
+        ibgda.register(self._images.data_ptr(), self._images.nbytes)
+        self._images_dev = self._images.data_ptr()
         # Record source offsets are relative to the pool's IPC allocation.
         self._source_base = storage.data_ptr() - pool.allocation_offset
 
