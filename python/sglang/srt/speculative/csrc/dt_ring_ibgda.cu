@@ -1,8 +1,8 @@
 // DT cross-host Target -> Draft push over NVSHMEM IBGDA (DT_TARGET_REMOTE_IBGDA=1).
 //
 // The NVSHMEM team (every Draft and Target export rank with a cross-host
-// pair) is fixed at launch and bootstrapped by UID with a deterministic
-// session id (NVSHMEM_BOOTSTRAP_UID_SESSION_ID, set by dt_ring_ibgda.py).
+// pair) is fixed at launch and bootstrapped by UID: PE 0 creates the unique
+// id (ib_uid), dt_ring_ibgda.py distributes it over dt_host_tcp.
 // The symmetric heap is host memory (NVSHMEM_HEAP_KIND=SYSMEM): the Draft's
 // ring worker polls a record's seq word with a plain CPU load, exactly like
 // a same-host ring.  Issue #376 measured that a device-memory heap cannot be
@@ -130,13 +130,24 @@ __global__ void credit_k(uint64_t* word, uint64_t value, int pe) {
 
 extern "C" {
 
-// Collective over the whole team: every member calls it once at startup.
-int ib_init(int device, int rank, int nranks) {
+int ib_uid_bytes() { return (int)sizeof(nvshmemx_uniqueid_t); }
+
+// PE 0 only, before ib_init: the team's unique id (starts the bootstrap root).
+int ib_uid(void* out) {
+  nvshmemx_uniqueid_t uid = NVSHMEMX_UNIQUEID_INITIALIZER;
+  if (nvshmemx_get_uniqueid(&uid) != 0) return -1;
+  memcpy(out, &uid, sizeof(uid));
+  return 0;
+}
+
+// Collective over the whole team: every member calls it once at startup
+// with PE 0's unique id.
+int ib_init(int device, int rank, int nranks, const void* uid_bytes) {
   cudaError_t e = cudaSetDevice(device);
   if (e != cudaSuccess) return (int)e;
   nvshmemx_init_attr_t attr = NVSHMEMX_INIT_ATTR_INITIALIZER;
-  nvshmemx_uniqueid_t uid = NVSHMEMX_UNIQUEID_INITIALIZER;
-  if (nvshmemx_get_uniqueid(&uid) != 0) return -1;
+  nvshmemx_uniqueid_t uid;
+  memcpy(&uid, uid_bytes, sizeof(uid));
   if (nvshmemx_set_attr_uniqueid_args(rank, nranks, &uid, &attr) != 0) return -2;
   if (nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr) != 0) return -3;
   if (nvshmem_my_pe() != rank || nvshmem_n_pes() != nranks) return -4;

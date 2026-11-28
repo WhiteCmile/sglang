@@ -3178,8 +3178,17 @@ class FlashMTPDraftEngine:
         ):
             return
         index = _index(self._canonical_draft_device(self.device))
+        hca = closest_ib_device(index)
+        uid = dt_ring_ibgda.share_uid(
+            self.instance_id,
+            hca,
+            [
+                self._remote_targets[remote.target_instance_id]
+                for remote in remotes.values()
+            ],
+        )
         ibgda = dt_ring_ibgda.init_team(
-            instance_id=self.instance_id, device=index, hca=closest_ib_device(index)
+            instance_id=self.instance_id, device=index, hca=hca, uid=uid
         )
         for session_id, remote in remotes.items():
             if remote.target_instance_id not in ibgda.pe:

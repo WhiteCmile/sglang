@@ -13,6 +13,10 @@ pairs are bootstrapped over:
 - ``rdma_ready`` / ``rdma_ready_resp``: the Draft's hidden-pull queue pair is
   ready to receive; the Target starts ready records and returns the slots
   already ready.
+- ``ibgda_uid`` / ``ibgda_uid_resp`` (DT_TARGET_REMOTE_IBGDA=1, issue #376):
+  the payload is the NVSHMEM team's unique id.  The team's PE 0 (a Draft)
+  deposits it at every team Target; the response carries the id the Target
+  holds (empty until deposited), which is how the other members get it.
 
 One server runs per Target instance on its host (``--dt-tcp-port``).  Wire
 format (single source of truth):
@@ -43,6 +47,7 @@ logger = logging.getLogger(__name__)
 # always the request base plus "_resp" (a trailing "_req" is stripped first).
 MSG_RDMA_CONNECT = "rdma_connect"
 MSG_RDMA_READY = "rdma_ready"
+MSG_IBGDA_UID = "ibgda_uid"
 
 _HEADER_LEN = struct.Struct("<I")
 _FRAME_LEN = struct.Struct("<I")

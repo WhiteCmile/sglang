@@ -873,6 +873,7 @@ class DTTargetController:
         self._host_tcp_server = None
         self._rdma_endpoint = None
         self._ibgda_pending = False
+        self._ibgda_uid = b""
         # A failed direct-GPU-source shutdown is not an ordinary close.  Until
         # every remote read is acknowledged, the pool remains the owner of its
         # exported allocation, producer events, and active leases.  Latch the
@@ -1035,6 +1036,12 @@ class DTTargetController:
                     self._host_tcp_server.register_handler(
                         MSG_RDMA_READY, self._rdma_endpoint.handle_ready
                     )
+                    if self._ibgda_pending:
+                        from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID
+
+                        self._host_tcp_server.register_handler(
+                            MSG_IBGDA_UID, self._handle_ibgda_uid
+                        )
                     logger.info(
                         "DT RDMA bootstrap listening on 0.0.0.0:%d "
                         "(host_addr=%s, hca=%s)",
@@ -3506,7 +3513,7 @@ class DTTargetController:
         from sglang.srt.speculative import dt_ring_ibgda
 
         rdma = self._rdma_endpoint
-        if rdma is None or dt_ring_ibgda.pending_peers(
+        if not self._ibgda_uid or dt_ring_ibgda.pending_peers(
             self.instance_id, rdma.ring_connected_drafts()
         ):
             return
@@ -3515,7 +3522,16 @@ class DTTargetController:
             instance_id=self.instance_id,
             device=self._feature_source_pool.device_index,
             hca=rdma.device.name,
+            uid=self._ibgda_uid,
         )
+
+    def _handle_ibgda_uid(self, _header: dict, payload: bytes) -> tuple[dict, bytes]:
+        """dt_host_tcp MSG_IBGDA_UID (server thread): PE 0 deposits the team's
+        unique id; every caller gets the id held (empty until deposited)."""
+
+        if payload:
+            self._ibgda_uid = bytes(payload)
+        return {"ok": True}, self._ibgda_uid
 
     def ready_sync(self, *, overlap_result=None) -> None:
         """The loop-head half of the poll (P3, issue #328): with

@@ -14,12 +14,12 @@ for its whole life.
 
 Team (premise P1: fixed at launch, no dynamic join): every Draft and every
 Target export rank that has a cross-host pair, listed by the launcher in
-``DT_IBGDA_TEAM`` (``name:role,...``, PE order) with the bootstrap root in
-``DT_IBGDA_SESSION`` (``addr:port`` of PE 0, a Draft).  The UID bootstrap
-derives the unique id from that session id, so nothing is exchanged.  A
-member initialises once every peer it pairs with is up (a Draft once every
-team Target registered, a Target once every team Draft connected its verbs
-ring leg), so all members enter the collective init within seconds.
+``DT_IBGDA_TEAM`` (``name:role,...``, PE order, Drafts first).  PE 0 (a
+Draft) creates the UID bootstrap's unique id once its verbs ring to every
+team Target is open and deposits it at every team Target over ``dt_host_tcp``
+(``MSG_IBGDA_UID``); the other Drafts fetch it from a Target.  A Target joins
+once it holds the id and every team Draft connected its verbs ring leg, so
+all members enter the collective init within seconds of each other.
 
 Memory: the symmetric heap is host memory (``NVSHMEM_HEAP_KIND=SYSMEM``; see
 the .cu header for the measurements behind it).  Every PE allocates the same
@@ -35,6 +35,7 @@ import ctypes
 import logging
 import mmap
 import os
+import time
 from collections import deque
 from pathlib import Path
 
@@ -80,6 +81,8 @@ _RING_BYTES = _layout(RING_CAPACITY)[3]
 _BLOCK_BYTES = _RING_BYTES + QUOTA_BYTES
 # NVSHMEM's own symmetric allocations ride on the same heap.
 _HEAP_SLACK = 64 << 20
+# Every team member is up within the launcher's startup window.
+_UID_TIMEOUT_S = 600.0
 
 
 def _build_library() -> Path:
@@ -133,57 +136,128 @@ def is_member(instance_id: str) -> bool:
     members = _team_spec()
     if not members:
         raise RuntimeError(
-            "DT_TARGET_REMOTE_IBGDA=1 needs the launcher's DT_IBGDA_TEAM: give the "
-            "first cross-host Draft a tcp_port (the NVSHMEM bootstrap root)"
+            "DT_TARGET_REMOTE_IBGDA=1 needs the launcher's DT_IBGDA_TEAM "
+            "(a cross-host topology)"
         )
     return any(name == instance_id for name, _ in members)
+
+
+def _region_bytes() -> int:
+    targets = sum(1 for _, role in _team_spec() if role == "target")
+    return _CREDIT_PAGE + targets * _BLOCK_BYTES
+
+
+_LIB = None
+
+
+def _library(hca: str):
+    """Load the extension with this process's NVSHMEM environment."""
+
+    global _LIB
+    if _LIB is not None:
+        return _LIB
+    os.environ.update(
+        NVSHMEM_BOOTSTRAP="UID",
+        NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=os.environ["NCCL_SOCKET_IFNAME"],
+        NVSHMEM_IB_ENABLE_IBGDA="1",
+        NVSHMEM_DISABLE_NCCL="1",
+        NVSHMEM_HEAP_KIND="SYSMEM",
+        NVSHMEM_SYMMETRIC_SIZE=str(_region_bytes() + _HEAP_SLACK),
+        NVSHMEM_HCA_LIST=f"{hca}:1",
+    )
+    lib = ctypes.CDLL(str(_build_library()))
+    i64, i32, vp = ctypes.c_int64, ctypes.c_int32, ctypes.c_void_p
+    lib.ib_uid_bytes.argtypes = []
+    lib.ib_uid_bytes.restype = i32
+    lib.ib_uid.argtypes = [vp]
+    lib.ib_uid.restype = i32
+    lib.ib_init.argtypes = [i32, i32, i32, ctypes.c_char_p]
+    lib.ib_init.restype = i32
+    lib.ib_malloc.argtypes = [i64]
+    lib.ib_malloc.restype = i64
+    lib.ib_barrier.argtypes = []
+    lib.ib_barrier.restype = None
+    lib.ib_register.argtypes = [i64, i64]
+    lib.ib_register.restype = i32
+    lib.ib_push.argtypes = [i64] * 25
+    lib.ib_push.restype = i32
+    lib.ib_dest_put.argtypes = [i64] * 5
+    lib.ib_dest_put.restype = i32
+    lib.ib_dest_image_bytes.argtypes = []
+    lib.ib_dest_image_bytes.restype = i32
+    if lib.ib_dest_image_bytes() != V2_DEST_META_OFFSET + 8:
+        raise DirectRingError("IBGDA destination image disagrees with the ring layout")
+    _LIB = lib
+    return lib
+
+
+def is_root(instance_id: str) -> bool:
+    members = _team_spec()
+    if members[0][1] != "draft":
+        raise DirectRingError("the IBGDA team's PE 0 must be a Draft")
+    return members[0][0] == instance_id
+
+
+def create_uid(hca: str) -> bytes:
+    """PE 0: the team's unique id (starts the bootstrap root listener)."""
+
+    lib = _library(hca)
+    uid = ctypes.create_string_buffer(lib.ib_uid_bytes())
+    if lib.ib_uid(uid):
+        raise DirectRingError("NVSHMEM unique id creation failed")
+    return uid.raw
+
+
+def share_uid(instance_id: str, hca: str, targets: list[tuple[str, int]]) -> bytes:
+    """A Draft's unique id: PE 0 creates it and deposits it at every team
+    Target's ``dt_host_tcp`` server; another Draft polls a Target until PE 0
+    deposited it.  ``targets``: (host, port) of every team Target."""
+
+    from sglang.srt.speculative.dt_host_tcp import MSG_IBGDA_UID, HostTcpConnection
+
+    if is_root(instance_id):
+        uid = create_uid(hca)
+        for host, port in targets:
+            conn = HostTcpConnection(host, port, _UID_TIMEOUT_S)
+            try:
+                conn.request(MSG_IBGDA_UID, {}, uid)
+            finally:
+                conn.close()
+        return uid
+    host, port = targets[0]
+    conn = HostTcpConnection(host, port, _UID_TIMEOUT_S)
+    deadline = time.monotonic() + _UID_TIMEOUT_S
+    try:
+        while True:
+            _header, uid = conn.request(MSG_IBGDA_UID, {})
+            if uid:
+                return bytes(uid)
+            if time.monotonic() > deadline:
+                raise DirectRingError("IBGDA team: PE 0 never deposited the unique id")
+            time.sleep(0.5)
+    finally:
+        conn.close()
 
 
 class IbgdaTeam:
     """This process's NVSHMEM membership: init, the heap region, the kernels."""
 
-    def __init__(self, *, instance_id: str, device: int, hca: str) -> None:
+    def __init__(self, *, instance_id: str, device: int, hca: str, uid: bytes) -> None:
         members = _team_spec()
         names = [name for name, _ in members]
         self.instance_id = instance_id
         self.pe = {name: index for index, name in enumerate(names)}
         self.targets = [name for name, role in members if role == "target"]
         self.rank = self.pe[instance_id]
-        region = _CREDIT_PAGE + len(self.targets) * _BLOCK_BYTES
-        os.environ.update(
-            NVSHMEM_BOOTSTRAP="UID",
-            NVSHMEM_BOOTSTRAP_UID_SESSION_ID=os.environ["DT_IBGDA_SESSION"],
-            NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=os.environ["NCCL_SOCKET_IFNAME"],
-            NVSHMEM_IB_ENABLE_IBGDA="1",
-            NVSHMEM_DISABLE_NCCL="1",
-            NVSHMEM_HEAP_KIND="SYSMEM",
-            NVSHMEM_SYMMETRIC_SIZE=str(region + _HEAP_SLACK),
-            NVSHMEM_HCA_LIST=f"{hca}:1",
-        )
-        lib = ctypes.CDLL(str(_build_library()))
-        i64, i32 = ctypes.c_int64, ctypes.c_int32
-        lib.ib_init.argtypes = [i32, i32, i32]
-        lib.ib_init.restype = i32
-        lib.ib_malloc.argtypes = [i64]
-        lib.ib_malloc.restype = i64
-        lib.ib_barrier.argtypes = []
-        lib.ib_barrier.restype = None
-        lib.ib_register.argtypes = [i64, i64]
-        lib.ib_register.restype = i32
-        lib.ib_push.argtypes = [i64] * 25
-        lib.ib_push.restype = i32
-        lib.ib_dest_put.argtypes = [i64] * 5
-        lib.ib_dest_put.restype = i32
-        lib.ib_dest_image_bytes.argtypes = []
-        lib.ib_dest_image_bytes.restype = i32
-        self._lib = lib
-        if lib.ib_dest_image_bytes() != V2_DEST_META_OFFSET + 8:
-            raise DirectRingError("IBGDA destination image disagrees with the ring layout")
+        region = _region_bytes()
+        lib = self._lib = _library(hca)
+        if len(uid) != lib.ib_uid_bytes():
+            raise DirectRingError("NVSHMEM unique id has the wrong size")
         logger.info(
             "IBGDA team init: %s is PE %d of %d (hca %s)", instance_id, self.rank,
             len(names), hca,
         )
-        rc = lib.ib_init(device, self.rank, len(names))
+        rc = lib.ib_init(device, self.rank, len(names), uid)
         if rc:
             raise DirectRingError(f"NVSHMEM team init failed: rc={rc}")
         self.base = int(lib.ib_malloc(region))
@@ -222,10 +296,10 @@ def team() -> IbgdaTeam | None:
     return _TEAM
 
 
-def init_team(*, instance_id: str, device: int, hca: str) -> IbgdaTeam:
+def init_team(*, instance_id: str, device: int, hca: str, uid: bytes) -> IbgdaTeam:
     global _TEAM
     if _TEAM is None:
-        _TEAM = IbgdaTeam(instance_id=instance_id, device=device, hca=hca)
+        _TEAM = IbgdaTeam(instance_id=instance_id, device=device, hca=hca, uid=uid)
     return _TEAM
 
 
