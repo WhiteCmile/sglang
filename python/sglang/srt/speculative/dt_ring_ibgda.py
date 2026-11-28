@@ -209,11 +209,18 @@ def _uid_request(payload: bytes = b"") -> bytes:
 
 
 def obtain_uid(instance_id: str, hca: str) -> bytes:
-    """The team's unique id, or b"" while PE 0 has not deposited it yet.
-    PE 0 creates it (starting the bootstrap root) and deposits it."""
+    """The team's unique id, or b"" while PE 0 has not deposited it yet (or
+    the rendezvous is not up).  PE 0 creates it (starting the bootstrap
+    root) and deposits it; PE 0 runs once every peer it pairs with is up,
+    which includes the rendezvous Target."""
+
+    from sglang.srt.speculative.dt_host_tcp import HostTcpError
 
     if _team_spec()[0][0] != instance_id:
-        return _uid_request()
+        try:
+            return _uid_request()
+        except HostTcpError:
+            return b""  # the rendezvous Target is not serving yet
     lib = _library(hca)
     uid = ctypes.create_string_buffer(lib.ib_uid_bytes())
     if lib.ib_uid(uid):
