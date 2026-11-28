@@ -523,6 +523,13 @@ class IbgdaRingPublisher(RingGpuPublisher):
         if rc:
             raise DirectRingError(f"IBGDA push launch failed: rc={rc}")
 
+    def close(self) -> None:
+        # The writer is this publisher's own (the session's verbs writer is
+        # the one in the Target's ring-writer table).
+        try:
+            super().close()
+        finally:
+            self._writer.close()
 
 
 class DraftIbgdaRing(DraftRingEndpoint):
