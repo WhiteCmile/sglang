@@ -47,8 +47,6 @@ struct DestImage {
   uint8_t bytes[DEST_IMAGE_BYTES];
 };
 
-uint8_t* g_dest_scratch = nullptr;  // registered source of dest_k's put
-
 __global__ void push_k(uint8_t* mirror, uint64_t capacity, uint64_t seq,
                        uint32_t source_slot_id, uint32_t slot_generation,
                        uint64_t source_byte_offset, uint64_t nbytes,
@@ -152,9 +150,6 @@ int ib_init(int device, int rank, int nranks, const void* uid_bytes) {
   if (nvshmemx_set_attr_uniqueid_args(rank, nranks, &uid, &attr) != 0) return -2;
   if (nvshmemx_init_attr(NVSHMEMX_INIT_WITH_UNIQUEID, &attr) != 0) return -3;
   if (nvshmem_my_pe() != rank || nvshmem_n_pes() != nranks) return -4;
-  e = cudaMalloc((void**)&g_dest_scratch, DEST_IMAGE_BYTES);
-  if (e != cudaSuccess) return (int)e;
-  if (nvshmemx_buffer_register(g_dest_scratch, DEST_IMAGE_BYTES) != 0) return -5;
   return 0;
 }
 
@@ -201,11 +196,13 @@ int64_t ib_device_alloc(int64_t bytes) {
   return (int64_t)p;
 }
 
-int ib_dest_put(int64_t stream, int64_t image_host, int64_t remote, int64_t seq,
-                int64_t pe) {
+// `scratch` (ib_device_alloc, DEST_IMAGE_BYTES) belongs to one writer and
+// its stream: concurrent dest_k on other streams must not share it.
+int ib_dest_put(int64_t stream, int64_t image_host, int64_t scratch, int64_t remote,
+                int64_t seq, int64_t pe) {
   DestImage image;
   memcpy(image.bytes, (const void*)image_host, DEST_IMAGE_BYTES);
-  dest_k<<<1, 128, 0, (cudaStream_t)stream>>>(image, g_dest_scratch, (uint8_t*)remote,
+  dest_k<<<1, 128, 0, (cudaStream_t)stream>>>(image, (uint8_t*)scratch, (uint8_t*)remote,
                                               (uint64_t)seq, (int)pe);
   return (int)cudaGetLastError();
 }

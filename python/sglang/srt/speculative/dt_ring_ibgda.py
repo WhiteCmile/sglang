@@ -185,7 +185,7 @@ def _library(hca: str):
     lib.ib_register.restype = i32
     lib.ib_push.argtypes = [i64] * 25
     lib.ib_push.restype = i32
-    lib.ib_dest_put.argtypes = [i64] * 5
+    lib.ib_dest_put.argtypes = [i64] * 6
     lib.ib_dest_put.restype = i32
     lib.ib_device_alloc.argtypes = [i64]
     lib.ib_device_alloc.restype = i64
@@ -394,7 +394,9 @@ class IbgdaRingWriter(TargetRingWriter):
         self.remote_dest = block + self._ring.dest_offset
         self.remote_quota = block + _RING_BYTES
         self._credit_index = self.pe
+        # dest_k's put source, private to this writer's stream.
         self._dest_stream = torch.cuda.Stream()
+        self._dest_scratch = ibgda.device_buffer(V2_DEST_META_OFFSET + 8)
         self._quota: deque = deque()  # (seq, start, end) of live ranges, FIFO
         self.shortfalls = {"ring": 0, "quota": 0}
 
@@ -453,6 +455,7 @@ class IbgdaRingWriter(TargetRingWriter):
         rc = self._team._lib.ib_dest_put(
             int(self._dest_stream.cuda_stream),
             self._ring.host_address + offset,
+            self._dest_scratch,
             self.remote_dest + (seq % self.capacity) * V2_DEST_STRIDE,
             seq,
             self.pe,
