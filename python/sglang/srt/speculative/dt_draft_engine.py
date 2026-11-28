@@ -11676,11 +11676,9 @@ class FlashMTPDraftEngine:
         slot_id, generation, nonce, data_offset, metadata_offset = resolved
         if (slot_id, generation, nonce) == (0, 0, 0):
             return None
-        registration = None
-        for registered in self._candidate_push_transport._registered.values():
-            if registered[0].target_instance_id == task.target_instance_id:
-                registration = registered[0]
-                break
+        registration = self._candidate_push_transport.registration(
+            task.target_instance_id
+        )
         if registration is None:
             return None
         return CandidateDestinationRef(

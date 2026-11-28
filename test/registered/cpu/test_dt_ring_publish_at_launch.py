@@ -757,23 +757,20 @@ def _make_record_engine(destination, *, at_launch=True):
     engine._client = SimpleNamespace(
         instance_session_id="draft-session", coordinator_session_id="coordinator"
     )
+    registration = SimpleNamespace(
+        target_instance_id="target",
+        target_session_id="session",
+        pool_generation="pool",
+        transport_session="transport",
+        target_device_id=0,
+        device_uuid="uuid",
+        row_width=4,
+        data_allocation_length=1 << 20,
+        metadata_allocation_length=1 << 16,
+        metadata_words=8,
+    )
     engine._candidate_push_transport = SimpleNamespace(
-        _registered={
-            "di": (
-                SimpleNamespace(
-                    target_instance_id="target",
-                    target_session_id="session",
-                    pool_generation="pool",
-                    transport_session="transport",
-                    target_device_id=0,
-                    device_uuid="uuid",
-                    row_width=4,
-                    data_allocation_length=1 << 20,
-                    metadata_allocation_length=1 << 16,
-                    metadata_words=8,
-                ),
-            )
-        }
+        registration=lambda target: registration if target == "target" else None
     )
     engine._ring_dest_region = True
     endpoint = SimpleNamespace(

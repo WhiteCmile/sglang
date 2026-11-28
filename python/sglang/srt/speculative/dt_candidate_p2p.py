@@ -2706,6 +2706,7 @@ class DraftCandidatePushTransport:
         # Target, connected at its first push; a failed connect fails that
         # Target's pushes for good, like a failed leg.
         self._remote_pushers: dict[str, object] = {}
+        self._remote_registrations: dict[str, object] = {}
         self._remote_errors: dict[str, BaseException] = {}
         self._closed = False
         # Cumulative scheduler-thread wall time in submit() per push lane
@@ -2770,6 +2771,7 @@ class DraftCandidatePushTransport:
                 remote_addr,
                 int(getattr(registration, "data_port", 0) or 0),
             )
+            self._remote_registrations[registration.target_instance_id] = registration
             return
         data_base, _ = self._mapping_cache.map(
             peer_instance_id=registration.target_instance_id,
@@ -3489,6 +3491,14 @@ class DraftCandidatePushTransport:
             return None
         worker.enable_batches(wake, ring_worker, self._producer_tag)
         return worker
+
+    def registration(self, target_instance_id: str):
+        """The arena registration of one Target, same-host or cross-host."""
+
+        for registered in self._registered.values():
+            if registered[0].target_instance_id == target_instance_id:
+                return registered[0]
+        return self._remote_registrations.get(target_instance_id)
 
     def late_push_row(self, task, source: int, row_bytes: int, region_entry: int,
                       position: int) -> list[int] | None:
