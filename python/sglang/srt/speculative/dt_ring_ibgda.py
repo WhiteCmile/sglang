@@ -248,6 +248,7 @@ class IbgdaTeam:
         self.pe = {name: index for index, name in enumerate(names)}
         self.targets = [name for name, role in members if role == "target"]
         self.rank = self.pe[instance_id]
+        self._registered: set[tuple[int, int]] = set()
         region = _region_bytes()
         lib = self._lib = _library(hca)
         if len(uid) != lib.ib_uid_bytes():
@@ -284,8 +285,14 @@ class IbgdaTeam:
         return self.base + 8 * self.pe[draft_instance_id]
 
     def register(self, address: int, nbytes: int) -> None:
+        """Register a put source once (NVSHMEM refuses a second registration;
+        every publisher of this Target shares its feature pool)."""
+
+        if (address, nbytes) in self._registered:
+            return
         if self._lib.ib_register(address, nbytes):
             raise DirectRingError("NVSHMEM buffer registration failed")
+        self._registered.add((address, nbytes))
 
     def device_buffer(self, nbytes: int) -> int:
         """A registered device buffer for put sources (lives until exit)."""
