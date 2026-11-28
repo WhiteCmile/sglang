@@ -3159,6 +3159,36 @@ class FlashMTPDraftEngine:
             registration.target_session_id,
             ring_id,
         )
+        self._maybe_open_ibgda_rings()
+
+    def _maybe_open_ibgda_rings(self) -> None:
+        """Join the IBGDA team (issue #376) once every team Target's verbs
+        ring is open, then serve one IBGDA ring per team Target beside it.
+        The Target's planner keeps the verbs ring for every wave its IBGDA
+        ring cannot take, so each ring keeps one transport for life."""
+
+        from sglang.srt.speculative import dt_ring_ibgda
+        from sglang.srt.speculative.dt_rdma import _index, closest_ib_device
+
+        if not dt_ring_ibgda.is_member(self.instance_id) or dt_ring_ibgda.team():
+            return
+        remotes = self._remote_ring_endpoints
+        if dt_ring_ibgda.pending_peers(
+            self.instance_id, {remote.target_instance_id for remote in remotes.values()}
+        ):
+            return
+        index = _index(self._canonical_draft_device(self.device))
+        ibgda = dt_ring_ibgda.init_team(
+            instance_id=self.instance_id, device=index, hca=closest_ib_device(index)
+        )
+        for session_id, remote in remotes.items():
+            if remote.target_instance_id not in ibgda.pe:
+                continue
+            ring_id = len(self._ring_targets) + 1
+            self._ring_endpoints[session_id] = dt_ring_ibgda.DraftIbgdaRing(
+                ibgda, worker=self._ring_worker, remote=remote, ring_id=ring_id
+            )
+            self._ring_targets[ring_id] = remote.target_instance_id
 
     def _poll_direct_rings(self) -> None:
         """Attach registered rings, take worker-completed entries, admit them."""
@@ -3238,7 +3268,10 @@ class FlashMTPDraftEngine:
         handle, length, pool_generation, source_session_id = registration
         self._ring_source_registration[endpoint.ring_id] = (handle, length)
         source_base = 0
-        if self._is_feature_backed:
+        if getattr(endpoint, "ibgda", False):
+            # Its source is its own landing quota (dt_ring_ibgda).
+            source_base = endpoint.quota_device
+        elif self._is_feature_backed:
             if not length:
                 raise RuntimeError("direct ring Target registered no source")
             source_base, _warm = self._feature_pull_transport._mapping_cache.map(

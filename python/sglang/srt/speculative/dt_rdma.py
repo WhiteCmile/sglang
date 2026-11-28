@@ -1182,6 +1182,18 @@ class TargetRdmaEndpoint:
                 for session in self._sessions.values()
             )
 
+    def ring_connected_drafts(self) -> set[str]:
+        """Draft instances whose ring leg is connected and not fenced."""
+
+        with self._lock:
+            return {
+                session.draft_instance_id
+                for session in self._sessions.values()
+                if session.ring_qp is not None
+                and not session.fenced
+                and not session.ring_fenced
+            }
+
     def ring_writer(self, draft_session_id: str) -> "TargetRemoteRingWriter | None":
         """The task-record ring writer for one Draft session, once its ring
         leg connected; None while pending, and forever after a fence."""

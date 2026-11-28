@@ -699,21 +699,17 @@ class RingGpuPublisher:
         entries_offset, active_offset = self._slot_offsets(staging_slot)
         base = active_offset >> 2
         self._stg_u32[base : base + request_count] = list(active_slots)
-        self._ext.publish(
+        self._launch(
             stream=stream,
-            ring_dev=self._entries_dev,
-            capacity=writer.capacity,
             seq=seq,
             source_slot_id=slot_id,
             slot_generation=generation,
             source_byte_offset=source_byte_offset,
             nbytes=nbytes,
             row_count=row_count,
-            row_bytes=self.row_bytes,
             request_count=request_count,
-            block_size=self.block_size,
             offset_stride=offset_stride,
-            staging_dev=self._staging_dev,
+            token_total=token_total,
             staging_entries_offset=entries_offset,
             staging_active_offset=active_offset,
             accept_dev=accept_dev,
@@ -722,6 +718,25 @@ class RingGpuPublisher:
         )
         writer.next_seq = next_seq(seq)
         return seq
+
+    def room_for(self, token_totals: list[int]) -> bool:
+        """Whether records of these committed-row bounds fit now, beyond the
+        entry credit (``free_entries``).  A same-host ring has no other
+        budget; the cross-host IBGDA publisher checks its landing quota."""
+
+        return True
+
+    def _launch(self, *, token_total: int, **args) -> None:
+        """Enqueue the kernel for one validated, pre-written record."""
+
+        self._ext.publish(
+            ring_dev=self._entries_dev,
+            capacity=self._writer.capacity,
+            row_bytes=self.row_bytes,
+            block_size=self.block_size,
+            staging_dev=self._staging_dev,
+            **args,
+        )
 
     def close(self) -> None:
         try:
@@ -1172,8 +1187,12 @@ def _build_native_library(
     command: list[str],
     version_args: list[str],
     cache_dir_env: str,
+    link_after: tuple[str, ...] = (),
 ) -> Path:
     """Compile ``source`` once and cache it by content and toolchain.
+
+    ``link_after`` follows the source on the command line (static libraries
+    the source's objects resolve against).
 
     The supported build path for ``speculative/csrc`` is runtime compilation
     with the module's pinned toolchain (the dt_ring_worker.cpp pattern):
@@ -1193,7 +1212,7 @@ def _build_native_library(
         identity.update(b"\0")
     identity.update(_toolchain_tag(resolved, version_args).encode())
     identity.update(b"\0")
-    identity.update("\0".join(command[1:]).encode())
+    identity.update("\0".join([*command[1:], *link_after]).encode())
     library = cache / f"{name}-{identity.hexdigest()[:24]}.so"
     if library.exists():
         return library
@@ -1202,7 +1221,7 @@ def _build_native_library(
         if not library.exists():
             partial = library.with_suffix(f".so.{os.getpid()}")
             subprocess.run(
-                [resolved, *command[1:], "-o", str(partial), str(source)],
+                [resolved, *command[1:], "-o", str(partial), str(source), *link_after],
                 check=True,
             )
             os.replace(partial, library)
@@ -1396,6 +1415,8 @@ class DraftRingWorker:
             ctypes.POINTER(RemoteRingSpec),
         ]
         lib.dt_ring_worker_attach_remote.restype = i32
+        lib.dt_ring_worker_set_ibgda.argtypes = [vp, i32, vp, u64, i32]
+        lib.dt_ring_worker_set_ibgda.restype = i32
         lib.dt_ring_worker_detach.argtypes = [vp, i32]
         lib.dt_ring_worker_detach.restype = u64
         lib.dt_ring_worker_seal.argtypes = [vp, u32]
@@ -1556,6 +1577,14 @@ class DraftRingWorker:
         if rc != 0:
             raise DirectRingError("native ring worker rejected a remote ring")
         self._endpoints[endpoint.ring_id] = endpoint
+
+    def set_ibgda(self, ring_id: int, credit: int, word: int, pe: int) -> None:
+        """Declare ``ring_id`` an IBGDA ring before it attaches (issue #376):
+        no producer-event wait, and ``credit(stream, word, seq, pe)`` behind
+        each entry's landing copy."""
+
+        if self._lib.dt_ring_worker_set_ibgda(self._handle, ring_id, credit, word, pe):
+            raise DirectRingError("native ring worker rejected an IBGDA ring")
 
     def drain_ready(self) -> np.ndarray:
         """Copy out every READY entry published since the last drain.

@@ -1,0 +1,494 @@
+"""Cross-host Target -> Draft push over NVSHMEM IBGDA (issue #376).
+
+``DT_TARGET_REMOTE_IBGDA=1`` (default 0): after a cross-host verify wave the
+Target's publish kernel (``csrc/dt_ring_ibgda.cu``) puts the committed hidden
+rows and the 4096-byte v2 record straight into the owner Draft's memory from
+the verify stream; the Draft's ring worker polls the record's seq word (the
+NVSHMEM signal) like a same-host ring and returns a credit word after its
+landing copy.  The CPU publisher hand-off, the slot-ready record, the RDMA
+READ and the Draft's CQ pickup of today's verbs path (``dt_rdma``) are gone
+for these waves.  A wave the IBGDA ring cannot take (ring or quota credit,
+landing geometry, any launch ineligibility) takes today's path; the two
+rings of a pair never carry the same wave, and each ring keeps one transport
+for its whole life.
+
+Team (premise P1: fixed at launch, no dynamic join): every Draft and every
+Target export rank that has a cross-host pair, listed by the launcher in
+``DT_IBGDA_TEAM`` (``name:role,...``, PE order) with the bootstrap root in
+``DT_IBGDA_SESSION`` (``addr:port`` of PE 0, a Draft).  The UID bootstrap
+derives the unique id from that session id, so nothing is exchanged.  A
+member initialises once every peer it pairs with is up (a Draft once every
+team Target registered, a Target once every team Draft connected its verbs
+ring leg), so all members enter the collective init within seconds.
+
+Memory: the symmetric heap is host memory (``NVSHMEM_HEAP_KIND=SYSMEM``; see
+the .cu header for the measurements behind it).  Every PE allocates the same
+region: a credit page (one u64 per PE, written by Drafts into a Target's
+copy) followed by one block per team Target: a ring in the same-host layout
+(``dt_direct_ring._layout``) and that Target's landing quota.  Only a
+Draft's copy of the blocks is used.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import mmap
+import os
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+
+from sglang.srt.speculative.dt_direct_ring import (
+    ENTRY_BYTES,
+    H_CAPACITY,
+    H_ENTRY_BYTES,
+    H_MAGIC,
+    H_MAX_ENTRY_BYTES,
+    H_OWNER_PID,
+    H_SOURCE_LENGTH_HI,
+    H_SOURCE_LENGTH_LO,
+    H_STATE,
+    H_VERSION,
+    POOL_GENERATION_OFFSET,
+    RING_CAPACITY,
+    RING_MAGIC,
+    RING_VERSION,
+    SOURCE_SESSION_OFFSET,
+    STATE_CLOSED,
+    STATE_REGISTERED,
+    STATE_SERVING,
+    V2_DEST_META_OFFSET,
+    V2_DEST_STRIDE,
+    DirectRingError,
+    DraftRingEndpoint,
+    RingGpuPublisher,
+    TargetRingWriter,
+    _build_native_library,
+    _layout,
+    _RingMapping,
+)
+
+logger = logging.getLogger(__name__)
+
+REMOTE_IBGDA = os.environ.get("DT_TARGET_REMOTE_IBGDA", "0") == "1"
+# Landing quota per (Target, Draft) pair, a FIFO byte ring of packed rows.
+QUOTA_BYTES = 64 << 20
+_CREDIT_PAGE = mmap.PAGESIZE
+_RING_BYTES = _layout(RING_CAPACITY)[3]
+_BLOCK_BYTES = _RING_BYTES + QUOTA_BYTES
+# NVSHMEM's own symmetric allocations ride on the same heap.
+_HEAP_SLACK = 64 << 20
+
+
+def _build_library() -> Path:
+    from sglang.srt.speculative.dt_ring_publish_ext import _nvcc, _sm_arch
+
+    import nvidia.nvshmem
+
+    home = Path(nvidia.nvshmem.__path__[0])
+    source = Path(__file__).with_name("csrc") / "dt_ring_ibgda.cu"
+    nvcc = _nvcc()
+    cuda_home = str(Path(nvcc).resolve().parent.parent)
+    arch = _sm_arch()
+    return _build_native_library(
+        "dt_ring_ibgda",
+        source,
+        [
+            nvcc,
+            "-O3",
+            "-std=c++17",
+            "-shared",
+            "-rdc=true",
+            "-Xcompiler",
+            "-fPIC",
+            f"-gencode=arch=compute_{arch},code=sm_{arch}",
+            f"-I{home / 'include'}",
+            f"-L{cuda_home}/lib64",
+        ],
+        ["--version"],
+        "DT_RING_IBGDA_BUILD_DIR",
+        link_after=(
+            str(home / "lib" / "libnvshmem_device.a"),
+            "-Xlinker",
+            str(home / "lib" / "libnvshmem_host.so.3"),
+            "-Xlinker",
+            f"-rpath={home / 'lib'}",
+            "-lcudart",
+        ),
+    )
+
+
+def _team_spec() -> list[tuple[str, str]]:
+    raw = os.environ.get("DT_IBGDA_TEAM", "")
+    return [tuple(item.split(":", 1)) for item in raw.split(",") if item]
+
+
+def is_member(instance_id: str) -> bool:
+    """Whether this cross-host process joins the team (flag on)."""
+
+    if not REMOTE_IBGDA:
+        return False
+    members = _team_spec()
+    if not members:
+        raise RuntimeError(
+            "DT_TARGET_REMOTE_IBGDA=1 needs the launcher's DT_IBGDA_TEAM: give the "
+            "first cross-host Draft a tcp_port (the NVSHMEM bootstrap root)"
+        )
+    return any(name == instance_id for name, _ in members)
+
+
+class IbgdaTeam:
+    """This process's NVSHMEM membership: init, the heap region, the kernels."""
+
+    def __init__(self, *, instance_id: str, device: int, hca: str) -> None:
+        members = _team_spec()
+        names = [name for name, _ in members]
+        self.instance_id = instance_id
+        self.pe = {name: index for index, name in enumerate(names)}
+        self.targets = [name for name, role in members if role == "target"]
+        self.rank = self.pe[instance_id]
+        region = _CREDIT_PAGE + len(self.targets) * _BLOCK_BYTES
+        os.environ.update(
+            NVSHMEM_BOOTSTRAP="UID",
+            NVSHMEM_BOOTSTRAP_UID_SESSION_ID=os.environ["DT_IBGDA_SESSION"],
+            NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME=os.environ["NCCL_SOCKET_IFNAME"],
+            NVSHMEM_IB_ENABLE_IBGDA="1",
+            NVSHMEM_DISABLE_NCCL="1",
+            NVSHMEM_HEAP_KIND="SYSMEM",
+            NVSHMEM_SYMMETRIC_SIZE=str(region + _HEAP_SLACK),
+            NVSHMEM_HCA_LIST=f"{hca}:1",
+        )
+        lib = ctypes.CDLL(str(_build_library()))
+        i64, i32 = ctypes.c_int64, ctypes.c_int32
+        lib.ib_init.argtypes = [i32, i32, i32]
+        lib.ib_init.restype = i32
+        lib.ib_malloc.argtypes = [i64]
+        lib.ib_malloc.restype = i64
+        lib.ib_barrier.argtypes = []
+        lib.ib_barrier.restype = None
+        lib.ib_register.argtypes = [i64, i64]
+        lib.ib_register.restype = i32
+        lib.ib_push.argtypes = [i64] * 25
+        lib.ib_push.restype = i32
+        lib.ib_dest_put.argtypes = [i64] * 5
+        lib.ib_dest_put.restype = i32
+        lib.ib_dest_image_bytes.argtypes = []
+        lib.ib_dest_image_bytes.restype = i32
+        self._lib = lib
+        if lib.ib_dest_image_bytes() != V2_DEST_META_OFFSET + 8:
+            raise DirectRingError("IBGDA destination image disagrees with the ring layout")
+        logger.info(
+            "IBGDA team init: %s is PE %d of %d (hca %s)", instance_id, self.rank,
+            len(names), hca,
+        )
+        rc = lib.ib_init(device, self.rank, len(names))
+        if rc:
+            raise DirectRingError(f"NVSHMEM team init failed: rc={rc}")
+        self.base = int(lib.ib_malloc(region))
+        if not self.base:
+            raise DirectRingError("NVSHMEM symmetric allocation failed")
+        ctypes.memset(self.base, 0, region)
+        # Every copy is zeroed before any member pushes into it.
+        lib.ib_barrier()
+        self.credits = np.ctypeslib.as_array(
+            ctypes.cast(self.base, ctypes.POINTER(ctypes.c_uint64)),
+            shape=(len(names),),
+        )
+        logger.info("IBGDA team ready: %d PEs, %d B region", len(names), region)
+
+    @property
+    def credit_function(self) -> int:
+        return ctypes.cast(self._lib.ib_credit, ctypes.c_void_p).value
+
+    def block(self, target_instance_id: str) -> int:
+        """Address of one Target's ring block (identical on every PE)."""
+
+        return self.base + _CREDIT_PAGE + self.targets.index(target_instance_id) * _BLOCK_BYTES
+
+    def credit_word(self, draft_instance_id: str) -> int:
+        return self.base + 8 * self.pe[draft_instance_id]
+
+    def register(self, address: int, nbytes: int) -> None:
+        if self._lib.ib_register(address, nbytes):
+            raise DirectRingError("NVSHMEM buffer registration failed")
+
+
+_TEAM: IbgdaTeam | None = None
+
+
+def team() -> IbgdaTeam | None:
+    return _TEAM
+
+
+def init_team(*, instance_id: str, device: int, hca: str) -> IbgdaTeam:
+    global _TEAM
+    if _TEAM is None:
+        _TEAM = IbgdaTeam(instance_id=instance_id, device=device, hca=hca)
+    return _TEAM
+
+
+def pending_peers(instance_id: str, peers_up) -> bool:
+    """Whether this member still waits for a peer before the collective
+    init: a Target pairs with every team Draft, a Draft with every team
+    Target (``peers_up``: the peer instance ids that are up)."""
+
+    roles = dict(_team_spec())
+    peer_role = "draft" if roles[instance_id] == "target" else "target"
+    return any(
+        role == peer_role and name not in peers_up for name, role in _team_spec()
+    )
+
+
+class _HeapRingMapping(_RingMapping):
+    """A same-host-layout ring over symmetric-heap memory (no file)."""
+
+    def __init__(self, address: int, capacity: int) -> None:
+        self.path = self.open_path = ""
+        self.capacity = capacity
+        self.entries_offset, self.ready_offset, self.dest_offset, total = _layout(capacity)
+        self.total_bytes = total
+        self.raw = np.ctypeslib.as_array(
+            ctypes.cast(address, ctypes.POINTER(ctypes.c_uint8)), shape=(total,)
+        )
+        self.header = self.raw[: mmap.PAGESIZE].view(np.uint32)
+        self.ready = self.raw[self.ready_offset : self.ready_offset + capacity * 4].view(
+            np.uint32
+        )
+        self.host_address = address
+
+    def close(self, *, unlink: bool) -> None:
+        self.raw = self.header = self.ready = None
+
+
+class IbgdaRingWriter(TargetRingWriter):
+    """Target side of one IBGDA ring: a local mirror of the Draft's ring.
+
+    The push kernel writes each record into the mirror exactly as the
+    same-host kernel writes a same-host ring, so the Target's cleanup
+    snapshots it unchanged.  ``read_proven`` and ``free_entries`` follow the
+    Draft's credit word (posted after its landing copy); the landing quota
+    is a FIFO byte ring released by the same credit.
+    """
+
+    def __init__(self, ibgda: IbgdaTeam, remote, *, pool) -> None:
+        import torch
+
+        path = f"/dev/shm/dt-ibgda-{os.getpid()}-{remote.draft_instance_id}"
+        ring = _RingMapping(path, capacity=RING_CAPACITY, create=True)
+        header = ring.header
+        header[H_MAGIC] = RING_MAGIC
+        header[H_VERSION] = RING_VERSION
+        header[H_CAPACITY] = RING_CAPACITY
+        header[H_ENTRY_BYTES] = ENTRY_BYTES
+        # The Draft receives packed committed rows, not the block-strided
+        # source window the Target's geometry checks bound with this field:
+        # the packed bound is checked against the Draft landing buffer in
+        # IbgdaRingPublisher.room_for.  No local owner process to probe.
+        header[H_MAX_ENTRY_BYTES] = 0xFFFFFFFF
+        header[H_OWNER_PID] = 0
+        header[H_STATE] = STATE_SERVING
+        ring.write_text(POOL_GENERATION_OFFSET, pool.pool_generation)
+        ring.publish()
+        super().__init__(path)
+        ring.close(unlink=True)  # the writer's own mapping keeps the pages
+        self._team = ibgda
+        self._remote = remote  # the pair's verbs writer: its fate is ours
+        self.draft_instance_id = remote.draft_instance_id
+        self.landing_bytes = min(remote.max_entry_bytes, QUOTA_BYTES)
+        self.draft_session_id = remote.draft_session_id
+        self.pe = ibgda.pe[remote.draft_instance_id]
+        block = ibgda.block(ibgda.instance_id)
+        self.remote_entries = block + self._ring.entries_offset
+        self.remote_dest = block + self._ring.dest_offset
+        self.remote_quota = block + _RING_BYTES
+        self._credit_index = self.pe
+        self._dest_stream = torch.cuda.Stream()
+        self._quota: deque = deque()  # (seq, start, end) of live ranges, FIFO
+        self.shortfalls = {"ring": 0, "quota": 0}
+
+    @property
+    def state(self) -> int:
+        return self._remote.state
+
+    def _credited(self) -> int:
+        return int(self._team.credits[self._credit_index])
+
+    def read_proven(self, seq: int) -> bool:
+        return self._credited() >= seq
+
+    def free_entries(self) -> int:
+        free = self.capacity - ((self.next_seq - 1) - self._credited())
+        if free <= 0:
+            self.shortfalls["ring"] += 1
+        return free
+
+    def _place(self, nbytes: int) -> int | None:
+        """Start of a free contiguous quota range of ``nbytes``, or None.
+
+        Live ranges run FIFO from the oldest one's start to the newest one's
+        end, wrapping at QUOTA_BYTES; the credit frees them in seq order."""
+
+        credited = self._credited()
+        while self._quota and self._quota[0][0] <= credited:
+            self._quota.popleft()
+        if not self._quota:
+            return 0 if nbytes <= QUOTA_BYTES else None
+        oldest, head = self._quota[0][1], self._quota[-1][2]
+        if head > oldest:  # not wrapped: [head, end) then [0, oldest)
+            if head + nbytes <= QUOTA_BYTES:
+                return head
+            return 0 if nbytes <= oldest else None
+        return head if head + nbytes <= oldest else None  # wrapped
+
+    def reserve(self, nbytes: int) -> int | None:
+        """Claim the next seq's packed-row range; None (counted) when full."""
+
+        start = self._place(nbytes)
+        if start is None:
+            self.shortfalls["quota"] += 1
+            return None
+        self._quota.append((self.next_seq, start, start + nbytes))
+        return start
+
+    def write_destinations(self, seq, entries, *, data_buffer_offset=0, metadata_buffer_offset=0):
+        super().write_destinations(
+            seq,
+            entries,
+            data_buffer_offset=data_buffer_offset,
+            metadata_buffer_offset=metadata_buffer_offset,
+        )
+        offset = self._ring.dest_offset + (seq % self.capacity) * V2_DEST_STRIDE
+        rc = self._team._lib.ib_dest_put(
+            int(self._dest_stream.cuda_stream),
+            self._ring.host_address + offset,
+            self.remote_dest + (seq % self.capacity) * V2_DEST_STRIDE,
+            seq,
+            self.pe,
+        )
+        if rc:
+            raise DirectRingError(f"IBGDA destination put failed: rc={rc}")
+
+    def close(self, *, unlink: bool = False) -> None:
+        logger.info(
+            "IBGDA ring to %s closed at seq %d; credit shortfalls %s",
+            self.draft_instance_id, self.next_seq - 1, self.shortfalls,
+        )
+        super().close(unlink=False)
+
+
+class IbgdaRingPublisher(RingGpuPublisher):
+    """``RingGpuPublisher`` whose kernel also pushes the wave to the Draft."""
+
+    def __init__(self, writer: IbgdaRingWriter, *, pool, **kwargs) -> None:
+        super().__init__(writer, runtime=pool._runtime, device=pool._storage.get_device(), **kwargs)
+        ibgda = writer._team
+        storage = pool._storage
+        # Put sources: the pool rows, the mirror (record images are built
+        # from it) and the per-entry remote images.
+        ibgda.register(storage.data_ptr(), storage.nbytes)
+        ibgda.register(writer._ring.host_address, writer._ring.total_bytes)
+        self._images_host, self._images_dev = self._ext.staging_alloc(
+            writer.capacity * ENTRY_BYTES
+        )
+        ibgda.register(self._images_host, writer.capacity * ENTRY_BYTES)
+        # Record source offsets are relative to the pool's IPC allocation.
+        self._source_base = storage.data_ptr() - pool.allocation_offset
+
+    def room_for(self, token_totals: list[int]) -> bool:
+        """Whether the landing quota takes these records, in order, now."""
+
+        writer = self._writer
+        claimed = []
+        try:
+            for total in token_totals:
+                if total * self.row_bytes > writer.landing_bytes:
+                    writer.shortfalls["quota"] += 1
+                    return False
+                if writer.reserve(total * self.row_bytes) is None:
+                    return False
+                claimed.append(total)
+            return True
+        finally:
+            for _ in claimed:  # a probe only: publish() reserves for real
+                writer._quota.pop()
+
+    def _launch(self, *, seq, token_total, **args) -> None:
+        writer = self._writer
+        # Packed committed rows; token_total bounds them (exact at park, the
+        # structural block bound at launch).
+        quota_offset = writer.reserve(token_total * self.row_bytes)
+        if quota_offset is None:
+            raise DirectRingError("IBGDA landing quota is full")
+        rc = writer._team._lib.ib_push(
+            args["stream"], self._entries_dev, writer.capacity, seq,
+            args["source_slot_id"], args["slot_generation"],
+            args["source_byte_offset"], args["nbytes"], args["row_count"],
+            self.row_bytes, args["request_count"], self.block_size,
+            args["offset_stride"], self._staging_dev,
+            args["staging_entries_offset"], args["staging_active_offset"],
+            args["accept_dev"], args["bonus_dev"], args["seq_lens_dev"],
+            self._source_base, self._images_dev, writer.remote_entries,
+            writer.remote_quota, quota_offset, writer.pe,
+        )
+        if rc:
+            raise DirectRingError(f"IBGDA push launch failed: rc={rc}")
+
+    def close(self) -> None:
+        # The images stay allocated: NVSHMEM keeps them registered until exit.
+        super().close()
+
+
+class DraftIbgdaRing(DraftRingEndpoint):
+    """Draft side of one IBGDA ring: the same-host consumer over the heap.
+
+    The Draft registers the ring itself (the Target cannot write this
+    header): source = the pair's landing quota, unfenced (no slot
+    geometry), the Target's pool generation and session from the verbs ring
+    leg.  ``attach`` serves it as an IBGDA ring (no producer event, credit
+    put behind the landing copy).
+    """
+
+    ibgda = True
+
+    def __init__(self, ibgda: IbgdaTeam, *, worker, remote, ring_id: int) -> None:
+        block = ibgda.block(remote.target_instance_id)
+        self._ring = _HeapRingMapping(block, RING_CAPACITY)
+        self.path = ""
+        self.ring_id = ring_id
+        self.target_session_id = remote.target_session_id
+        self._init_mailbox(RING_CAPACITY)
+        header = self._ring.header
+        header[H_MAGIC] = RING_MAGIC
+        header[H_VERSION] = RING_VERSION
+        header[H_CAPACITY] = RING_CAPACITY
+        header[H_ENTRY_BYTES] = ENTRY_BYTES
+        header[H_MAX_ENTRY_BYTES] = worker.landing_bytes
+        header[H_OWNER_PID] = os.getpid()
+        header[H_SOURCE_LENGTH_LO] = QUOTA_BYTES & 0xFFFFFFFF
+        header[H_SOURCE_LENGTH_HI] = QUOTA_BYTES >> 32
+        self._ring.write_text(POOL_GENERATION_OFFSET, remote.pool_generation)
+        self._ring.write_text(SOURCE_SESSION_OFFSET, remote.source_session_id)
+        header[H_STATE] = STATE_REGISTERED
+        self._runtime = None
+        # The SYSMEM heap is CUDA-registered host memory (UVA).
+        self.device_base = block
+        self.ready_device = block + self._ring.ready_offset
+        self.quota_device = block + _RING_BYTES
+        self.attached = False
+        self.pool_generation = ""
+        self.source_session_id = ""
+        worker.set_ibgda(
+            ring_id,
+            ibgda.credit_function,
+            ibgda.credit_word(ibgda.instance_id),
+            ibgda.pe[remote.target_instance_id],
+        )
+
+    def close(self) -> None:
+        if self._ring is None:
+            return
+        self._ring.header[H_STATE] = STATE_CLOSED
+        self._ring.close(unlink=False)
+        self._ring = None

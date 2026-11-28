@@ -123,6 +123,9 @@ class _Publisher:
     def free_entries(self):
         return 3
 
+    def room_for(self, token_totals):
+        return True
+
     def rid_hash_for(self, rid):
         return 0xA5 ^ len(rid)
 

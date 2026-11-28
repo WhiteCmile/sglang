@@ -30,6 +30,15 @@
 // Verbs are reached through dt_rdma_verbs.cpp's entry points, passed in at
 // attach; this library still links no RDMA library.
 //
+// IBGDA rings (issue #376, DT_TARGET_REMOTE_IBGDA=1) are cross-host rings
+// served like same-host v2 rings: the Target's push kernel puts the record
+// (seq word as the NVSHMEM signal) into host memory this worker polls and
+// the committed rows into the ring's landing quota, also host memory, which
+// is this ring's "source".  There is no producer event to wait on (the rows
+// landed before the seq did); after the landing copy the worker returns the
+// seq to the Target through `credit` (dt_ring_ibgda.cu ib_credit), which
+// frees the record slot, the quota range and the Target's source rows.
+//
 // Native ingress (Draft redesign D6, design §6, DT_DRAFT_INGRESS=native):
 // after serving an entry the worker also publishes per-row READY entries
 // (fixed 128-byte ReadyEntry) on an SPSC queue to the scheduler.  v2 records
@@ -412,6 +421,11 @@ struct Ring {
   const uint64_t* mail_ack = nullptr;  // last mailbox seq the main loop parsed
   void* ledger = nullptr;          // native rid ledger (v2 records), or null
   std::unique_ptr<Remote> remote;  // set for a cross-host ring
+  // IBGDA ring only (dt_ring_worker_set_ibgda): the credit put behind the
+  // landing copy, into `credit_word` on Target PE `credit_pe`.
+  int (*credit)(void*, uint64_t, uint64_t, int) = nullptr;
+  uint64_t credit_word = 0;
+  int credit_pe = -1;
   // Last seq this worker consumed (content snapshotted, ring slot released);
   // read by the scheduler for its rid eviction horizon.
   std::atomic<uint64_t> consumed_seq{0};
@@ -505,6 +519,14 @@ struct Worker {
   std::atomic<uint64_t> landing_stalls{0};
   dt_probe::Probe* probe = nullptr;  // set before start; null unless profiling
   std::unique_ptr<Ingress> ingress;  // set before start; null unless native ingress
+  // IBGDA credit settings registered before their ring attaches (by ring id).
+  struct IbgdaCredit {
+    int ring_id;
+    void* credit;
+    uint64_t word;
+    int pe;
+  };
+  std::vector<IbgdaCredit> ibgda_pending;
   std::thread thread;
 };
 
@@ -875,6 +897,13 @@ bool finish_entry(Worker* w, Ring* r) {
     return false;
   }
   stamp(w, dt_probe::INPUT_READY_ISSUED, r, r->next_seq);
+  if (r->credit != nullptr) {
+    rc = r->credit(r->stream, r->credit_word, r->next_seq, r->credit_pe);
+    if (rc != 0) {
+      fail(w, rc, r->id);
+      return false;
+    }
+  }
   if (r->header != nullptr) r->header[5] = (uint32_t)r->next_seq;
   r->consumed_seq.store(r->next_seq, std::memory_order_release);
   advance_seq(r);
@@ -899,9 +928,12 @@ bool enqueue_pull(Worker* w, Ring* r, uint32_t index, uint64_t source_offset,
   memcpy(&event_handle, event_handle_bytes, sizeof(event_handle));
   stamp(w, dt_probe::PLACEMENT, r, r->next_seq, placement_arg(k, offset));
   CUevent producer = nullptr;
-  CUresult rc = timed(w->probe, dt_probe::IPC_OPEN_EVENT,
-                      [&] { return w->api.cuIpcOpenEventHandle(&producer, event_handle); });
-  if (rc == 0)
+  CUresult rc = 0;
+  // An IBGDA record's rows landed before its seq: nothing to wait on.
+  if (r->credit == nullptr)
+    rc = timed(w->probe, dt_probe::IPC_OPEN_EVENT,
+               [&] { return w->api.cuIpcOpenEventHandle(&producer, event_handle); });
+  if (rc == 0 && producer)
     rc = timed(w->probe, dt_probe::STREAM_WAIT_EVENT,
                [&] { return w->api.cuStreamWaitEvent(r->stream, producer, 0); });
   if (producer)
@@ -960,6 +992,8 @@ bool serve_entry_v2(Worker* w, Ring* r) {
        (h.source_byte_offset - slot_base) % h.row_bytes == 0 &&
        h.source_byte_offset + h.nbytes <=
            r->allocation_offset + (uint64_t)(h.source_slot_id + 1) * r->slot_nbytes);
+  // An IBGDA ring's source is its unfenced landing quota: rows only.
+  if (r->credit != nullptr && h.source_byte_offset % h.row_bytes != 0) geometry_ok = false;
   if (h.reserved[1] != r->pool_tag ||
       (r->slot_count && h.source_slot_id >= r->slot_count) || !geometry_ok ||
       (r->slot_generations && h.source_slot_id < r->slot_count &&
@@ -1636,6 +1670,18 @@ int dt_ring_worker_attach(void* handle, int ring_id, uint64_t entries_host, uint
     r->dest_seq_at = dest_seq_at;
     r->mail_pin.assign(capacity, 0);
   }
+  {
+    std::lock_guard<std::mutex> guard(w->lock);
+    for (size_t i = 0; i < w->ibgda_pending.size(); ++i) {
+      const Worker::IbgdaCredit& c = w->ibgda_pending[i];
+      if (c.ring_id != ring_id) continue;
+      r->credit = reinterpret_cast<int (*)(void*, uint64_t, uint64_t, int)>(c.credit);
+      r->credit_word = c.word;
+      r->credit_pe = c.pe;
+      w->ibgda_pending.erase(w->ibgda_pending.begin() + i);
+      break;
+    }
+  }
   w->api.cuCtxSetCurrent(w->ctx);
   // CU_STREAM_NON_BLOCKING: never serialize with the legacy default stream.
   if (w->api.cuStreamCreateWithPriority(&r->stream, 0x1, w->stream_priority) != 0) {
@@ -1704,6 +1750,19 @@ int dt_ring_remote_record_check(const uint8_t* entry, uint64_t entry_bytes,
   memcpy(&h, entry, sizeof(h));
   return remote_record_check(h, expected_seq, entry_bytes - 128, table, slot_count,
                              allocation_offset, slot_nbytes, row_bytes, landing_bytes);
+}
+
+// Declare ring `ring_id` an IBGDA ring (see the header) BEFORE it attaches:
+// the Target may already have pushed records the worker serves at once.
+int dt_ring_worker_set_ibgda(void* handle, int ring_id, void* credit, uint64_t word,
+                             int pe) {
+  Worker* w = static_cast<Worker*>(handle);
+  if (!credit || !word || pe < 0) return -1;
+  std::lock_guard<std::mutex> guard(w->lock);
+  for (Ring* r : w->rings)
+    if (r->id == ring_id) return -2;
+  w->ibgda_pending.push_back(Worker::IbgdaCredit{ring_id, credit, word, pe});
+  return 0;
 }
 
 // Stop serving a ring; returns its next unserved seq.  Its queued copies may

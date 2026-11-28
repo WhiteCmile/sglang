@@ -872,6 +872,7 @@ class DTTargetController:
         # server and the RDMA endpoint it connects; None while disabled.
         self._host_tcp_server = None
         self._rdma_endpoint = None
+        self._ibgda_pending = False
         # A failed direct-GPU-source shutdown is not an ordinary close.  Until
         # every remote read is acknowledged, the pool remains the owner of its
         # exported allocation, producer events, and active leases.  Latch the
@@ -1018,6 +1019,14 @@ class DTTargetController:
                         arena=self._candidate_arena,
                         device_index=owner.device.index,
                         on_landed_push=self._consume_remote_source_proof,
+                    )
+                    from sglang.srt.speculative import dt_ring_ibgda
+
+                    # Export rank of a cross-host Target with a feature pool:
+                    # joins the IBGDA team once its Drafts connected (poll).
+                    self._ibgda_pending = (
+                        self._feature_source_pool is not None
+                        and dt_ring_ibgda.is_member(self.instance_id)
                     )
                     self._host_tcp_server = HostTcpServer("0.0.0.0", dt_tcp_port)
                     self._host_tcp_server.register_handler(
@@ -3484,8 +3493,29 @@ class DTTargetController:
         batch_result.dt_dflash_release_ns = time.monotonic_ns() - phase_started_ns
 
     def poll(self, *, overlap_result=None) -> None:
+        if getattr(self, "_ibgda_pending", False):
+            self._maybe_init_ibgda()
         self.ready_sync(overlap_result=overlap_result)
         self.control_phase()
+
+    def _maybe_init_ibgda(self) -> None:
+        """Join the IBGDA team (issue #376) once every team Draft connected
+        its verbs ring leg: the collective init then meets every member
+        within seconds (see dt_ring_ibgda)."""
+
+        from sglang.srt.speculative import dt_ring_ibgda
+
+        rdma = self._rdma_endpoint
+        if rdma is None or dt_ring_ibgda.pending_peers(
+            self.instance_id, rdma.ring_connected_drafts()
+        ):
+            return
+        self._ibgda_pending = False
+        dt_ring_ibgda.init_team(
+            instance_id=self.instance_id,
+            device=self._feature_source_pool.device_index,
+            hca=rdma.device.name,
+        )
 
     def ready_sync(self, *, overlap_result=None) -> None:
         """The loop-head half of the poll (P3, issue #328): with
@@ -7979,21 +8009,36 @@ class DTTargetController:
             return publisher
         writer = self._direct_ring_writer(draft_session_id)
         pool = self._feature_source_pool
-        if writer is None or pool is None or writer.is_remote:
-            # Kernel-published waves write the ring's device memory directly;
-            # that stays a same-host path (#182 keeps v2 off the remote ring;
-            # remote waves fall back to per-round records on the remote ring).
+        if writer is None or pool is None:
             return None
-        from sglang.srt.speculative.dt_direct_ring import RingGpuPublisher
-
-        publisher = RingGpuPublisher(
-            writer,
-            runtime=pool._runtime,
-            device=pool._storage.get_device(),
+        geometry = dict(
             max_batch_slots=int(self.scheduler.max_running_requests),
             block_size=self.block_size,
             row_bytes=self.pivot_width * 2,
         )
+        if writer.is_remote:
+            # A cross-host pair publishes kernel records only over its IBGDA
+            # ring (issue #376, DT_TARGET_REMOTE_IBGDA=1); otherwise its
+            # waves take per-round records on the verbs ring (#182).
+            from sglang.srt.speculative import dt_ring_ibgda
+
+            ibgda = dt_ring_ibgda.team()
+            if ibgda is None or writer.draft_instance_id not in ibgda.pe:
+                return None
+            publisher = dt_ring_ibgda.IbgdaRingPublisher(
+                dt_ring_ibgda.IbgdaRingWriter(ibgda, writer, pool=pool),
+                pool=pool,
+                **geometry,
+            )
+        else:
+            from sglang.srt.speculative.dt_direct_ring import RingGpuPublisher
+
+            publisher = RingGpuPublisher(
+                writer,
+                runtime=pool._runtime,
+                device=pool._storage.get_device(),
+                **geometry,
+            )
         writers = getattr(self, "_ring_publishers", None)
         if writers is None:
             writers = self._ring_publishers = {}
@@ -8225,6 +8270,14 @@ class DTTargetController:
         for session_id, count in claim.items():
             if publishers[session_id].free_entries() < count:
                 return self._launch_fallback(batch, "credit")
+            if not publishers[session_id].room_for(
+                [
+                    len(rows) * self.block_size
+                    for chunk_session, _publisher, rows in chunks
+                    if chunk_session == session_id
+                ]
+            ):
+                return self._launch_fallback(batch, "quota")
         _mark("eligibility")
         launch_destinations = None
         chunk_destinations = None
@@ -8778,6 +8831,11 @@ class DTTargetController:
             if token_total * self.pivot_width * 2 > publisher.writer.max_entry_bytes:
                 # This chunk exceeds the Draft landing buffer.
                 return _skip("landing")
+        for session_id, publisher in publishers.items():
+            if not publisher.room_for(
+                [total for chunk_session, _p, _r, total in chunks if chunk_session == session_id]
+            ):
+                return _skip("quota")
             if (
                 len(chunks) == 1
                 and deferred
@@ -9170,7 +9228,7 @@ class DTTargetController:
             writers = []
             revoked = False
             for record in wave.records:
-                writer = self._ring_writers.get(record.session_id)
+                writer = self._ring_publish_writer(record.session_id)
                 if writer is None:
                     self._feature_source_pool.quarantine_reserved(
                         wave.slot_id, wave.generation
@@ -9579,6 +9637,17 @@ class DTTargetController:
         self._ring_publish_backpressure = {
             record.session_id for wave in retained for record in wave.records
         }
+
+    def _ring_publish_writer(self, draft_session_id: str):
+        """The ring a session's kernel-published records went to: its own
+        ring same-host, its IBGDA mirror cross-host (issue #376); None once
+        the session's ring writer retired."""
+
+        writer = self._ring_writers.get(draft_session_id)
+        publisher = getattr(self, "_ring_publishers", {}).get(draft_session_id)
+        if writer is None or publisher is None:
+            return writer
+        return publisher.writer
 
     def _direct_ring_writer(self, draft_session_id: str):
         """Return the serving ring to one owner Draft session, or None.
@@ -10008,7 +10077,7 @@ class DTTargetController:
             blocked_since = self._ring_read_blocked_since = {}
         now_ns = time.monotonic_ns()
         for draft_session_id, outstanding in self._ring_outstanding.items():
-            writer = self._ring_writers[draft_session_id]
+            writer = self._ring_publish_writer(draft_session_id)
             while outstanding:
                 seq, transfer_id, pull = outstanding[0]
                 if not writer.read_proven(seq):
@@ -10085,7 +10154,7 @@ class DTTargetController:
         for draft_session_id, outstanding in tuple(self._ring_outstanding.items()):
             if not outstanding:
                 continue
-            writer = self._ring_writers[draft_session_id]
+            writer = self._ring_publish_writer(draft_session_id)
             gone = writer.state == STATE_CLOSED
             if not gone and writer.owner_pid:
                 try:
