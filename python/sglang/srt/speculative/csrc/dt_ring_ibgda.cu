@@ -108,8 +108,9 @@ __global__ void push_k(uint8_t* mirror, uint64_t capacity, uint64_t seq,
 
 __global__ void dest_k(DestImage image, uint8_t* scratch, uint8_t* remote,
                        uint64_t seq, int pe) {
+  // The seq word is published last by the signal, never inside the put.
   for (int i = threadIdx.x; i < DEST_IMAGE_BYTES; i += blockDim.x)
-    scratch[i] = image.bytes[i];
+    scratch[i] = i >= DEST_SEQ_OFFSET && i < DEST_SEQ_OFFSET + 8 ? 0 : image.bytes[i];
   __syncthreads();
   if (threadIdx.x == 0) {
     uint64_t* word = (uint64_t*)(remote + DEST_SEQ_OFFSET);
