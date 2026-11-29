@@ -371,10 +371,60 @@ class FlashAttentionBackend(AttentionBackend):
         k_sf, v_sf = self.token_to_kv_pool.get_kv_scale_buffer(layer.layer_id)
         return {"sfq": q_descale, "sfk": k_sf, "sfv": v_sf}
 
+    def _target_verify_metadata_in_graph_eligible(
+        self,
+        forward_mode: ForwardMode,
+        spec_info: Optional[SpecInput],
+        encoder_lens: Optional[torch.Tensor],
+    ) -> bool:
+        """Whether the TARGET_VERIFY graph refreshes its metadata in-graph.
+
+        The refresh reads only the static replay buffers (seq_lens,
+        req_pool_indices) and writes the static per-bucket metadata, so it is
+        recorded once by init_forward_metadata_in_graph and replayed with the
+        graph; the replay then costs zero host dispatches. Excluded shapes
+        keep the out-of-graph refresh: ragged verify carries per-request
+        k-extents the uniform recorded body cannot express, SWA translates the
+        replay-time (non-static) out_cache_loc, and encoder rows size their
+        page-table writes from host values.
+        """
+        return (
+            forward_mode.is_target_verify()
+            and self.topk <= 1
+            and not self.use_sliding_window_kv_pool
+            and encoder_lens is None
+            and getattr(spec_info, "ragged_verify_layout", None) is None
+        )
+
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         # Single-CG has no Python between steps, so one capturable kernel updates
         # the persistent metadata.
-        if not forward_batch.forward_mode.is_draft_extend_v2():
+        forward_mode = forward_batch.forward_mode
+        if self._target_verify_metadata_in_graph_eligible(
+            forward_mode,
+            forward_batch.spec_info,
+            getattr(forward_batch, "encoder_lens", None),
+        ):
+            bs = forward_batch.batch_size
+            metadata = self.target_verify_metadata[bs]
+            metadata.cache_seqlens_int32.copy_(
+                forward_batch.seq_lens[:bs] + self.speculative_num_draft_tokens
+            )
+            # Page table built on-device (self-guards on cache_seqlens);
+            # max_seq_len_k left unset -- unread here (scheduler_metadata is
+            # normal-decode-only).
+            metadata.cu_seqlens_k[1:].copy_(
+                torch.cumsum(metadata.cache_seqlens_int32, dim=0, dtype=torch.int32)
+            )
+            build_trtllm_mha_page_table(
+                req_to_token=self.req_to_token,
+                req_pool_indices=forward_batch.req_pool_indices[:bs],
+                cache_seqlens=metadata.cache_seqlens_int32,
+                page_table=metadata.page_table,
+                page_size=self.page_size,
+            )
+            return
+        if not forward_mode.is_draft_extend_v2():
             return
         bs = forward_batch.batch_size
         metadata = self.draft_extend_metadata[bs]
@@ -513,6 +563,15 @@ class FlashAttentionBackend(AttentionBackend):
                 # sees num_tokens_per_req (not 1) for all replays of this graph.
                 self.forward_metadata.max_seq_len_q = num_tokens // bs
         else:
+            if self._target_verify_metadata_in_graph_eligible(
+                forward_mode, spec_info, encoder_lens
+            ):
+                # The refresh was recorded into the graph
+                # (init_forward_metadata_in_graph); a replay only rebinds the
+                # static per-bucket struct.
+                self.forward_metadata = self.target_verify_metadata[bs]
+                self.forward_metadata_spec_decode_expand = None
+                return
             # A stale non-None seq_lens_cpu buffer would under-size max_seq_pages
             # (stale page-table rows -> OOB); force None under sync-free.
             self._apply_cuda_graph_metadata(

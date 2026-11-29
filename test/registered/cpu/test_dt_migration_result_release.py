@@ -2722,7 +2722,7 @@ def test_dflash_pages_and_rows_returned_after_release_and_migration() -> None:
     metadata_device = torch.zeros((5, 8), dtype=torch.int64)
 
     def simulate_proposal(state, block_size=3):
-        """The ownership half of _run_dflash_proposal: one batched tail
+        """The ownership half of _launch_dflash_proposal: one batched tail
         allocation, one page-table write, kv_allocated_len = valid + B."""
         valid = state.valid_committed_len
         allocated = state.req.kv.kv_allocated_len

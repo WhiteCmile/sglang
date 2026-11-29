@@ -579,6 +579,25 @@ class InputReadyFeature:
 
 
 @dataclass(slots=True)
+class _DFlashProposalPrep:
+    """Preallocated proposal inputs built by _prepare_dflash_proposal before
+    the batch's first GPU op is enqueued (issue #394); the launch fills them
+    on the stream."""
+
+    tail_total: int
+    block_ids: torch.Tensor
+    positions: torch.Tensor
+    block_cache_locs: torch.Tensor
+    input_embeds: torch.Tensor
+    forward_batch: ForwardBatch
+    measurement_rows: int
+    candidates: torch.Tensor
+    # CUDA: the launch fills the block tensors with the block-prep kernel and
+    # the embedding gather; the CPU fallback filled them in prepare.
+    fill_block_on_device: bool
+
+
+@dataclass(slots=True)
 class PendingDFlashCompletion:
     pending: list[PendingDraftTask]
     staging_slots: tuple[int, ...]
@@ -8326,6 +8345,17 @@ class FlashMTPDraftEngine:
         if marks is not None:
             marks["metadata"] = proposal_metadata_ready_ns
 
+        proposal_prep = None
+        if proposal_indices:
+            # Every host computation the proposal launch needs, done before
+            # the batch's first GPU op is enqueued: the GPU stream then never
+            # waits on Python between the in-span ops (issue #394).
+            proposal_prep = self._prepare_dflash_proposal(
+                states=proposal_states,
+                req_pool_indices=proposal_req_pool_indices,
+                prefix_lens=proposal_prefix_lens,
+                bonus_tokens=proposal_bonus_tokens,
+            )
         materialize_start.record(torch.cuda.current_stream(self.device))
         if gather_source is not None:
             self._dflash_materializer.append_rows(
@@ -8348,12 +8378,13 @@ class FlashMTPDraftEngine:
         candidates = None
         proposal_execution = None
         proposal_fallback_reason = None
-        if proposal_indices:
+        if proposal_prep is not None:
             (
                 candidates,
                 proposal_execution,
                 proposal_fallback_reason,
-            ) = self._run_dflash_proposal(
+            ) = self._launch_dflash_proposal(
+                proposal_prep,
                 states=proposal_states,
                 req_pool_indices=proposal_req_pool_indices,
                 prefix_lens=proposal_prefix_lens,
@@ -8914,23 +8945,23 @@ class FlashMTPDraftEngine:
         )
         return state, cache_loc, positions
 
-    def _run_dflash_proposal(
+    def _prepare_dflash_proposal(
         self,
         *,
         states: list[PersistentDraftRequest],
         req_pool_indices: torch.Tensor,
         prefix_lens: torch.Tensor,
-        alloc_starts: torch.Tensor,
         bonus_tokens: torch.Tensor,
-    ) -> tuple[torch.Tensor, str, str | None]:
+    ) -> _DFlashProposalPrep:
+        """Host half of the DFlash proposal submit (issue #394).
+
+        Every Python computation the launch needs runs here, before the
+        batch's first GPU op is enqueued, so the stream never waits on the
+        host between the in-span ops.  The returned bundle carries the
+        preallocated tensors the launch fills on the stream.
+        """
         batch_size = len(states)
         block_size = int(self.profile.block_size)
-        req_pool = self._draft_model_runner.req_to_token_pool
-        allocator = self._draft_model_runner.token_to_kv_pool_allocator
-        marks = self._submit_marks
-        # Each row's block head still maps the previous round's lookahead
-        # pages, which this forward overwrites; only the tail beyond the
-        # current allocation takes fresh pages, in one batched allocation.
         tail_total = 0
         for state in states:
             tail = (
@@ -8948,8 +8979,96 @@ class FlashMTPDraftEngine:
             dtype=torch.int32,
             device="cpu",
         )
-        tail_pages = allocator.alloc(tail_total) if tail_total else None
-        if tail_total and tail_pages is None:
+        fill_block_on_device = self._canonical_draft_device(self.device).type == "cuda"
+        if fill_block_on_device:
+            block_ids = torch.empty(
+                (batch_size, block_size), dtype=torch.int64, device=self.device
+            )
+            positions = torch.empty(
+                (batch_size, block_size), dtype=torch.int64, device=self.device
+            )
+            block_cache_locs = torch.empty(
+                (batch_size, block_size), dtype=torch.int64, device=self.device
+            )
+            input_embeds = torch.empty(
+                (batch_size * block_size, self._token_embedding.weight.shape[1]),
+                dtype=self._token_embedding.weight.dtype,
+                device=self.device,
+            )
+        else:
+            req_pool = self._draft_model_runner.req_to_token_pool
+            block_ids = torch.full(
+                (batch_size, block_size),
+                self._mask_token_id,
+                dtype=torch.int64,
+                device=self.device,
+            )
+            block_ids[:, 0].copy_(bonus_tokens)
+            positions = prefix_lens.unsqueeze(1) + self._block_pos_offsets
+            block_cache_locs = req_pool.req_to_token[
+                req_pool_indices.unsqueeze(1).expand_as(positions), positions
+            ].to(torch.int64)
+            input_embeds = self._token_embedding(block_ids).reshape(
+                batch_size * block_size, -1
+            )
+        forward_batch = ForwardBatch(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            batch_size=batch_size,
+            input_ids=block_ids.reshape(-1),
+            req_pool_indices=req_pool_indices,
+            seq_lens=prefix_lens,
+            out_cache_loc=block_cache_locs.reshape(-1),
+            seq_lens_sum=int(seq_lens_cpu.sum()),
+            seq_lens_cpu=seq_lens_cpu,
+            positions=positions.reshape(-1),
+            input_embeds=input_embeds,
+            spec_algorithm=SpeculativeAlgorithm.DFLASH,
+            spec_info=self._draft_block_spec_info,
+            capture_hidden_mode=CaptureHiddenMode.NULL,
+            device_timer_category="draft_proposal",
+            rids=[state.request_id for state in states],
+        )
+        measurement_rows = sum(
+            state.request_id.startswith(DT_BENCHMARK_MEASUREMENT_RID_PREFIX)
+            for state in states
+        )
+        candidates = torch.empty(
+            (batch_size, block_size), dtype=torch.int32, device=self.device
+        )
+        return _DFlashProposalPrep(
+            tail_total=tail_total,
+            block_ids=block_ids,
+            positions=positions,
+            block_cache_locs=block_cache_locs,
+            input_embeds=input_embeds,
+            forward_batch=forward_batch,
+            measurement_rows=measurement_rows,
+            candidates=candidates,
+            fill_block_on_device=fill_block_on_device,
+        )
+
+    def _launch_dflash_proposal(
+        self,
+        prep: _DFlashProposalPrep,
+        *,
+        states: list[PersistentDraftRequest],
+        req_pool_indices: torch.Tensor,
+        prefix_lens: torch.Tensor,
+        alloc_starts: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, str, str | None]:
+        """GPU half of the DFlash proposal submit: one contiguous burst of
+        stream work behind _prepare_dflash_proposal's host computations."""
+        batch_size = len(states)
+        block_size = int(self.profile.block_size)
+        req_pool = self._draft_model_runner.req_to_token_pool
+        allocator = self._draft_model_runner.token_to_kv_pool_allocator
+        marks = self._submit_marks
+        # Each row's block head still maps the previous round's lookahead
+        # pages, which this forward overwrites; only the tail beyond the
+        # current allocation takes fresh pages, in one batched allocation.
+        tail_pages = allocator.alloc(prep.tail_total) if prep.tail_total else None
+        if prep.tail_total and tail_pages is None:
             raise RuntimeError("DFLASH proposal KV-page OOM")
         pages_installed = False
         try:
@@ -8970,65 +9089,33 @@ class FlashMTPDraftEngine:
             if marks is not None:
                 marks["proposal_kv"] = time.monotonic_ns()
 
-            if self._canonical_draft_device(self.device).type == "cuda":
+            if prep.fill_block_on_device:
                 from sglang.kernels.ops.speculative.dflash import (
                     _prepare_dflash_draft_block_unchecked,
                 )
 
-                block_ids = torch.empty(
-                    (batch_size, block_size), dtype=torch.int64, device=self.device
-                )
-                positions = torch.empty(
-                    (batch_size, block_size), dtype=torch.int64, device=self.device
-                )
-                block_cache_locs = torch.empty(
-                    (batch_size, block_size), dtype=torch.int64, device=self.device
-                )
                 _prepare_dflash_draft_block_unchecked(
                     bonus_tokens=bonus_tokens,
                     prefix_lens=prefix_lens,
                     req_pool_indices=req_pool_indices,
                     req_to_token=req_pool.req_to_token,
-                    block_ids_out=block_ids,
-                    positions_out=positions,
-                    cache_loc_out=block_cache_locs,
+                    block_ids_out=prep.block_ids,
+                    positions_out=prep.positions,
+                    cache_loc_out=prep.block_cache_locs,
                     mask_token_id=self._mask_token_id,
                 )
-            else:
-                block_ids = torch.full(
-                    (batch_size, block_size),
-                    self._mask_token_id,
-                    dtype=torch.int64,
-                    device=self.device,
+                # Embedding.from_pretrained(freeze=True) keeps padding_idx=-1,
+                # so the module call is exactly this gather into the
+                # preallocated buffer.
+                torch.index_select(
+                    self._token_embedding.weight,
+                    0,
+                    prep.block_ids.reshape(-1),
+                    out=prep.input_embeds,
                 )
-                block_ids[:, 0].copy_(bonus_tokens)
-                positions = prefix_lens.unsqueeze(1) + self._block_pos_offsets
-                block_cache_locs = req_pool.req_to_token[
-                    req_pool_indices.unsqueeze(1).expand_as(positions), positions
-                ].to(torch.int64)
-            out_cache_loc = block_cache_locs.reshape(-1)
-            input_embeds = self._token_embedding(block_ids).reshape(
-                batch_size * block_size, -1
-            )
-            forward_batch = ForwardBatch(
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                batch_size=batch_size,
-                input_ids=block_ids.reshape(-1),
-                req_pool_indices=req_pool_indices,
-                seq_lens=prefix_lens,
-                out_cache_loc=out_cache_loc,
-                seq_lens_sum=int(seq_lens_cpu.sum()),
-                seq_lens_cpu=seq_lens_cpu,
-                positions=positions.reshape(-1),
-                input_embeds=input_embeds,
-                spec_algorithm=SpeculativeAlgorithm.DFLASH,
-                spec_info=self._draft_block_spec_info,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                device_timer_category="draft_proposal",
-                rids=[state.request_id for state in states],
-            )
             if marks is not None:
                 marks["proposal_inputs"] = time.monotonic_ns()
+            forward_batch = prep.forward_batch
             draft_out = self._draft_model_runner.forward(forward_batch)
             proposal_execution = "graph" if draft_out.can_run_graph else "eager"
             proposal_fallback_reason = (
@@ -9046,16 +9133,12 @@ class FlashMTPDraftEngine:
             proposals = self._dflash_sampler.out[: batch_size * (block_size - 1)].view(
                 batch_size, block_size - 1
             )
-            measurement_rows = sum(
-                state.request_id.startswith(DT_BENCHMARK_MEASUREMENT_RID_PREFIX)
-                for state in states
-            )
-            if measurement_rows:
+            if prep.measurement_rows:
                 self._record_graph_measurement(
                     path="dflash_proposal",
                     execution=proposal_execution,
-                    measurement_rows=measurement_rows,
-                    measurement_batch_rows=measurement_rows,
+                    measurement_rows=prep.measurement_rows,
+                    measurement_batch_rows=prep.measurement_rows,
                     batch_size=batch_size,
                     model_runner_event_id=(
                         self._draft_model_runner._last_cuda_graph_measurement_event_id
@@ -9064,9 +9147,7 @@ class FlashMTPDraftEngine:
                     expected_graph_replays=1,
                     fallback_reason=proposal_fallback_reason,
                 )
-            candidates = torch.empty(
-                (batch_size, block_size), dtype=torch.int32, device=self.device
-            )
+            candidates = prep.candidates
             candidates[:, 0].copy_(bonus_tokens)
             candidates[:, 1:].copy_(proposals)
             return candidates, proposal_execution, proposal_fallback_reason

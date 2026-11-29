@@ -23,6 +23,7 @@ from sglang.srt.speculative.dt_draft_engine import (
     PendingDraftTask,
     PendingEagle3Completion,
     PendingFeatureBatch,
+    _DFlashProposalPrep,
 )
 from sglang.srt.speculative.dt_feature_p2p import (
     DraftFeaturePullTransport,
@@ -1007,8 +1008,23 @@ def test_dflash_proposal_recovery_fence_failure_retains_all_gpu_ownership(
     )
 
     def launch_through_real_proposal_handler(**_kwargs) -> None:
-        FlashMTPDraftEngine._run_dflash_proposal(
+        # The page install is the first stream op of the launch half, so a
+        # hand-built prep bundle reaches the same failure point the real
+        # prepare/launch split would (issue #394).
+        prep = _DFlashProposalPrep(
+            tail_total=2,
+            block_ids=None,
+            positions=None,
+            block_cache_locs=None,
+            input_embeds=None,
+            forward_batch=None,
+            measurement_rows=0,
+            candidates=None,
+            fill_block_on_device=True,
+        )
+        FlashMTPDraftEngine._launch_dflash_proposal(
             engine,
+            prep,
             states=[proposal_state],
             req_pool_indices=torch.tensor([0], dtype=torch.int64),
             prefix_lens=torch.tensor([2], dtype=torch.int64),
