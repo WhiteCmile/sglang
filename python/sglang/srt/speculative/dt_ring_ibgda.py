@@ -43,6 +43,7 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
+from dt_protocol import ring_confirmation_enabled
 
 from sglang.srt.speculative.dt_direct_ring import (
     ENTRY_BYTES,
@@ -77,6 +78,12 @@ from sglang.srt.speculative.dt_direct_ring import (
 logger = logging.getLogger(__name__)
 
 REMOTE_IBGDA = os.environ.get("DT_TARGET_REMOTE_IBGDA", "0") == "1"
+if REMOTE_IBGDA and ring_confirmation_enabled():
+    # push_k re-bases an IBGDA record's rows onto the Draft's landing quota,
+    # so the Target-pool range a Coordinator confirmation names can never
+    # match it (_ring_record_task_matches); the legacy confirmation loop
+    # keeps the verbs path.
+    raise RuntimeError("DT_TARGET_REMOTE_IBGDA=1 requires DT_RING_CONFIRMATION=0")
 # Landing quota per (Target, Draft) pair, a FIFO byte ring of packed rows.
 QUOTA_BYTES = 64 << 20
 _CREDIT_PAGE = mmap.PAGESIZE
