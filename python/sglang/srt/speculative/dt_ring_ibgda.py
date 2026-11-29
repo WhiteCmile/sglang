@@ -174,6 +174,10 @@ def _library(hca: str):
         NVSHMEM_IB_ENABLE_IBGDA="1",
         NVSHMEM_DISABLE_NCCL="1",
         NVSHMEM_HEAP_KIND="SYSMEM",
+        # With /dev/gdrdrv present NVSHMEM's IBRC transport GDRCopy-pins the
+        # heap at init, which fails for a SYSMEM heap (ibrc.cpp:554 "gdrcopy
+        # pin_buffer failed") and aborts the team init (issue #382 probe).
+        NVSHMEM_DISABLE_GDRCOPY="1",
         NVSHMEM_SYMMETRIC_SIZE=str(_region_bytes() + _HEAP_SLACK),
         NVSHMEM_HCA_LIST=f"{hca}:1",
     )

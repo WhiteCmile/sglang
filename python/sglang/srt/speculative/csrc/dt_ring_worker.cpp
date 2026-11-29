@@ -422,10 +422,12 @@ struct Ring {
   void* ledger = nullptr;          // native rid ledger (v2 records), or null
   std::unique_ptr<Remote> remote;  // set for a cross-host ring
   // IBGDA ring only (dt_ring_worker_set_ibgda): the credit put behind the
-  // landing copy, into `credit_word` on Target PE `credit_pe`.
+  // landing copy, into `credit_word` on Target PE `credit_pe`; it adds the
+  // seqs served since `credited` (dt_ring_ibgda.cu credit_k).
   int (*credit)(void*, uint64_t, uint64_t, int) = nullptr;
   uint64_t credit_word = 0;
   int credit_pe = -1;
+  uint64_t credited = 0;
   // Last seq this worker consumed (content snapshotted, ring slot released);
   // read by the scheduler for its rid eviction horizon.
   std::atomic<uint64_t> consumed_seq{0};
@@ -898,11 +900,12 @@ bool finish_entry(Worker* w, Ring* r) {
   }
   stamp(w, dt_probe::INPUT_READY_ISSUED, r, r->next_seq);
   if (r->credit != nullptr) {
-    rc = r->credit(r->stream, r->credit_word, r->next_seq, r->credit_pe);
+    rc = r->credit(r->stream, r->credit_word, r->next_seq - r->credited, r->credit_pe);
     if (rc != 0) {
       fail(w, rc, r->id);
       return false;
     }
+    r->credited = r->next_seq;
   }
   if (r->header != nullptr) r->header[5] = (uint32_t)r->next_seq;
   r->consumed_seq.store(r->next_seq, std::memory_order_release);
@@ -1678,6 +1681,7 @@ int dt_ring_worker_attach(void* handle, int ring_id, uint64_t entries_host, uint
       r->credit = reinterpret_cast<int (*)(void*, uint64_t, uint64_t, int)>(c.credit);
       r->credit_word = c.word;
       r->credit_pe = c.pe;
+      r->credited = first_seq - 1;
       w->ibgda_pending.erase(w->ibgda_pending.begin() + i);
       break;
     }

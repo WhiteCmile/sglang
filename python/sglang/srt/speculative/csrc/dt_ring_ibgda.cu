@@ -5,10 +5,13 @@
 // id (ib_uid), dt_ring_ibgda.py distributes it over dt_host_tcp.
 // The symmetric heap is host memory (NVSHMEM_HEAP_KIND=SYSMEM): the Draft's
 // ring worker polls a record's seq word with a plain CPU load, exactly like
-// a same-host ring.  Issue #376 measured that a device-memory heap cannot be
-// polled by the CPU here (no GDRCopy) and that neither a host cuMemCreate
+// a same-host ring.  Issue #376 measured that neither a host cuMemCreate
 // buffer on a VIDMEM heap nor a device one on a SYSMEM heap registers as
-// symmetric (analysis/issue-376/probe376.cu).
+// symmetric (analysis/issue-376/probe376.cu), so record, signal and rows
+// share one placement.  Issue #382 measured the VIDMEM heap with the CPU
+// reading it through a GDRCopy mapping (analysis/issue-382/probe382.cu):
+// ~1 us per polled load and ~6 us per 4 KB record read cost more than the
+// D2D landing copy saves over the H2D one (~3 us), so the heap stays SYSMEM.
 //
 // push_k (Target verify stream, one block, non-resident): fills the wave's
 // v2 record into the Target's local mirror ring exactly like publish_k
@@ -24,7 +27,13 @@
 // the Draft's ring (seq word 0, fence, fields, fence, seq word).
 //
 // credit_k (Draft ring worker stream, after the landing copy): one signal
-// put of the served seq into this Draft's credit word on the Target.
+// ADD into this Draft's credit word on the Target of the seqs served since
+// the previous credit, so the word is the last served seq once every credit
+// landed.  Not SET: successive credit_k launches may take different QPs
+// (NVSHMEM_IBGDA_RC_MAP_BY=sm, several HCAs) with no ordering between them,
+// and a late SET of an older seq would move the word backwards; ADDs commute,
+// and any partial sum still proves only seqs whose copies (stream-ordered
+// before the latest credit_k) are done.
 
 #include <cuda_runtime.h>
 #include <nvshmem.h>
@@ -121,8 +130,8 @@ __global__ void dest_k(DestImage image, uint8_t* scratch, uint8_t* remote,
   }
 }
 
-__global__ void credit_k(uint64_t* word, uint64_t value, int pe) {
-  nvshmemx_signal_op(word, value, NVSHMEM_SIGNAL_SET, pe);
+__global__ void credit_k(uint64_t* word, uint64_t served, int pe) {
+  nvshmemx_signal_op(word, served, NVSHMEM_SIGNAL_ADD, pe);
 }
 
 }  // namespace
@@ -208,9 +217,9 @@ int ib_dest_put(int64_t stream, int64_t image_host, int64_t scratch, int64_t rem
 }
 
 // Called by the Draft ring worker thread (dt_ring_worker.cpp) on a ring's
-// stream, behind the landing copy of `value`'s record.
-int ib_credit(void* stream, uint64_t word, uint64_t value, int pe) {
-  credit_k<<<1, 1, 0, (cudaStream_t)stream>>>((uint64_t*)word, value, pe);
+// stream, behind the landing copy of the last of the `served` new seqs.
+int ib_credit(void* stream, uint64_t word, uint64_t served, int pe) {
+  credit_k<<<1, 1, 0, (cudaStream_t)stream>>>((uint64_t*)word, served, pe);
   return (int)cudaGetLastError();
 }
 
