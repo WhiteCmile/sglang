@@ -236,11 +236,19 @@ def wait_uid(instance_id: str, hca: str) -> bytes:
         time.sleep(0.5)
 
 
-def join(instance_id: str, device: int, hca: str) -> IbgdaTeam | None:
-    """Join the team at startup when this process is a member (flag on)."""
+def join(instance_id: str, device: int, hca: str | None = None) -> IbgdaTeam | None:
+    """Join the team at startup when this process is a member (flag on).
+
+    ``hca`` defaults to the verbs path's choice for ``device``; it is resolved
+    only for a member, so a non-member never needs an InfiniBand NIC.
+    """
 
     if not is_member(instance_id):
         return None
+    if hca is None:
+        from sglang.srt.speculative.dt_rdma import closest_ib_device
+
+        hca = closest_ib_device(device)
     return init_team(
         instance_id=instance_id, device=device, hca=hca, uid=wait_uid(instance_id, hca)
     )

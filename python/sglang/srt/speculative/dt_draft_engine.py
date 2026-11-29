@@ -1549,13 +1549,13 @@ class FlashMTPDraftEngine:
             self._initialize_migration_transport()
             self._initialize_pivot_staging()
             from sglang.srt.speculative import dt_ring_ibgda
-            from sglang.srt.speculative.dt_rdma import _index, closest_ib_device
+            from sglang.srt.speculative.dt_rdma import _index
 
             # IBGDA team (issue #376): joined before registration, so the
             # blocking collective init runs before any heartbeat.
-            if dt_ring_ibgda.is_member(self.instance_id):
-                index = _index(self._canonical_draft_device(self.device))
-                dt_ring_ibgda.join(self.instance_id, index, closest_ib_device(index))
+            dt_ring_ibgda.join(
+                self.instance_id, _index(self._canonical_draft_device(self.device))
+            )
             self._client.pool = self._kv_pool
             self._client.register_draft(timeout_s=registration_timeout_s)
             self._publish_capacity()

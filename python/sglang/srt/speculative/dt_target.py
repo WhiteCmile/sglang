@@ -1045,18 +1045,16 @@ class DTTargetController:
                     )
                 if self._feature_source_pool is not None:
                     from sglang.srt.speculative import dt_ring_ibgda
-                    from sglang.srt.speculative.dt_rdma import closest_ib_device
 
                     # IBGDA team (issue #376): joined before registration,
                     # so the blocking collective init runs before any
                     # heartbeat or TP collective of the scheduler loop.
-                    device = self._feature_source_pool.device_index
                     dt_ring_ibgda.join(
                         self.instance_id,
-                        device,
+                        self._feature_source_pool.device_index,
                         self._rdma_endpoint.device.name
                         if self._rdma_endpoint is not None
-                        else closest_ib_device(device),
+                        else None,
                     )
                 self._client.register_target(
                     timeout_s=self.server_args.draft_target_registration_timeout_s
