@@ -16,12 +16,13 @@ Team (premise P1: fixed at launch, no dynamic join): every Draft and every
 Target export rank that has a cross-host pair, plus idle "pad" Targets
 (NVSHMEM requires the same PE count on every host), listed by the launcher
 in ``DT_IBGDA_TEAM`` (``name:role,...``, PE order; dt_launcher.topology
-``ibgda_team_env``).  PE 0 creates the UID bootstrap's unique id once it is
-ready and deposits it at the rendezvous Target ``DT_IBGDA_UID_AT`` over
-``dt_host_tcp`` (``MSG_IBGDA_UID``); every other member fetches it there.  A
-Draft joins once its verbs ring to every team Target is open, a Target once
-every team Draft connected its ring leg, a pad at once, so all members enter
-the collective init within seconds of each other.
+``ibgda_team_env``).  Every member joins at startup, before it registers
+with the Coordinator (the collective init blocks until all are there; no
+heartbeat runs yet): PE 0 creates the UID bootstrap's unique id and
+deposits it at the rendezvous Target ``DT_IBGDA_UID_AT`` over
+``dt_host_tcp`` (``MSG_IBGDA_UID``); every other member fetches it there.
+Joining never waits for traffic: a pair's IBGDA ring is set up when its
+verbs ring leg opens, and the Target pushes into a pair only after that.
 
 Memory: the symmetric heap is host memory (``NVSHMEM_HEAP_KIND=SYSMEM``; see
 the .cu header for the measurements behind it).  Every PE allocates the same
@@ -208,34 +209,41 @@ def _uid_request(payload: bytes = b"") -> bytes:
         conn.close()
 
 
-def obtain_uid(instance_id: str, hca: str) -> bytes:
-    """The team's unique id, or b"" while PE 0 has not deposited it yet (or
-    the rendezvous is not up).  PE 0 creates it (starting the bootstrap
-    root) and deposits it; PE 0 runs once every peer it pairs with is up,
-    which includes the rendezvous Target."""
+def wait_uid(instance_id: str, hca: str) -> bytes:
+    """The team's unique id: PE 0 creates it (starting the bootstrap root)
+    and deposits it at the rendezvous; every member polls the rendezvous
+    until it is up and holds the id."""
 
     from sglang.srt.speculative.dt_host_tcp import HostTcpError
 
-    if _team_spec()[0][0] != instance_id:
-        try:
-            return _uid_request()
-        except HostTcpError:
-            return b""  # the rendezvous Target is not serving yet
-    lib = _library(hca)
-    uid = ctypes.create_string_buffer(lib.ib_uid_bytes())
-    if lib.ib_uid(uid):
-        raise DirectRingError("NVSHMEM unique id creation failed")
-    _uid_request(uid.raw)
-    return uid.raw
-
-
-def wait_uid(instance_id: str, hca: str) -> bytes:
+    uid = b""
+    if _team_spec()[0][0] == instance_id:
+        lib = _library(hca)
+        buffer = ctypes.create_string_buffer(lib.ib_uid_bytes())
+        if lib.ib_uid(buffer):
+            raise DirectRingError("NVSHMEM unique id creation failed")
+        uid = buffer.raw
     deadline = time.monotonic() + _UID_TIMEOUT_S
-    while not (uid := obtain_uid(instance_id, hca)):
+    while True:
+        try:
+            held = _uid_request(uid)
+            if held:
+                return held
+        except HostTcpError:
+            pass  # the rendezvous Target is not serving yet
         if time.monotonic() > deadline:
-            raise DirectRingError("IBGDA team: PE 0 never deposited the unique id")
+            raise DirectRingError("IBGDA team: the unique-id rendezvous never answered")
         time.sleep(0.5)
-    return uid
+
+
+def join(instance_id: str, device: int, hca: str) -> IbgdaTeam | None:
+    """Join the team at startup when this process is a member (flag on)."""
+
+    if not is_member(instance_id):
+        return None
+    return init_team(
+        instance_id=instance_id, device=device, hca=hca, uid=wait_uid(instance_id, hca)
+    )
 
 
 class IbgdaTeam:
@@ -315,20 +323,6 @@ def init_team(*, instance_id: str, device: int, hca: str, uid: bytes) -> IbgdaTe
     if _TEAM is None:
         _TEAM = IbgdaTeam(instance_id=instance_id, device=device, hca=hca, uid=uid)
     return _TEAM
-
-
-def pending_peers(instance_id: str, peers_up) -> bool:
-    """Whether this member still waits for a peer before the collective
-    init: a Target pairs with every team Draft, a Draft with every team
-    Target (``peers_up``: the peer instance ids that are up)."""
-
-    role = dict(_team_spec())[instance_id]
-    if role == "pad":
-        return False
-    peer_role = "draft" if role == "target" else "target"
-    return any(
-        role == peer_role and name not in peers_up for name, role in _team_spec()
-    )
 
 
 class _HeapRingMapping(_RingMapping):

@@ -1548,6 +1548,14 @@ class FlashMTPDraftEngine:
                 ]
             self._initialize_migration_transport()
             self._initialize_pivot_staging()
+            from sglang.srt.speculative import dt_ring_ibgda
+            from sglang.srt.speculative.dt_rdma import _index, closest_ib_device
+
+            # IBGDA team (issue #376): joined before registration, so the
+            # blocking collective init runs before any heartbeat.
+            if dt_ring_ibgda.is_member(self.instance_id):
+                index = _index(self._canonical_draft_device(self.device))
+                dt_ring_ibgda.join(self.instance_id, index, closest_ib_device(index))
             self._client.pool = self._kv_pool
             self._client.register_draft(timeout_s=registration_timeout_s)
             self._publish_capacity()
@@ -3159,39 +3167,20 @@ class FlashMTPDraftEngine:
             registration.target_session_id,
             ring_id,
         )
-        self._maybe_open_ibgda_rings()
-
-    def _maybe_open_ibgda_rings(self) -> None:
-        """Join the IBGDA team (issue #376) once every team Target's verbs
-        ring is open, then serve one IBGDA ring per team Target beside it.
-        The Target's planner keeps the verbs ring for every wave its IBGDA
-        ring cannot take, so each ring keeps one transport for life."""
-
         from sglang.srt.speculative import dt_ring_ibgda
-        from sglang.srt.speculative.dt_rdma import _index, closest_ib_device
 
         dt_ring_ibgda.require_member(self.instance_id)
-        if not dt_ring_ibgda.is_member(self.instance_id) or dt_ring_ibgda.team():
-            return
-        remotes = self._remote_ring_endpoints
-        if dt_ring_ibgda.pending_peers(
-            self.instance_id, {remote.target_instance_id for remote in remotes.values()}
-        ):
-            return
-        index = _index(self._canonical_draft_device(self.device))
-        hca = closest_ib_device(index)
-        uid = dt_ring_ibgda.wait_uid(self.instance_id, hca)
-        ibgda = dt_ring_ibgda.init_team(
-            instance_id=self.instance_id, device=index, hca=hca, uid=uid
-        )
-        for session_id, remote in remotes.items():
-            if remote.target_instance_id not in ibgda.pe:
-                continue
-            ring_id = len(self._ring_targets) + 1
-            self._ring_endpoints[session_id] = dt_ring_ibgda.DraftIbgdaRing(
-                ibgda, worker=self._ring_worker, remote=remote, ring_id=ring_id
+        ibgda = dt_ring_ibgda.team()
+        if ibgda is not None and registration.target_instance_id in ibgda.pe:
+            # The pair's IBGDA ring beside the verbs ring (issue #376): the
+            # Target pushes into it only after this verbs ring leg opened.
+            ibgda_ring_id = len(self._ring_targets) + 1
+            self._ring_endpoints[registration.target_session_id] = (
+                dt_ring_ibgda.DraftIbgdaRing(
+                    ibgda, worker=worker, remote=endpoint, ring_id=ibgda_ring_id
+                )
             )
-            self._ring_targets[ring_id] = remote.target_instance_id
+            self._ring_targets[ibgda_ring_id] = registration.target_instance_id
 
     def _poll_direct_rings(self) -> None:
         """Attach registered rings, take worker-completed entries, admit them."""
