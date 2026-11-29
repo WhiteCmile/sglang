@@ -1,8 +1,9 @@
 """Cross-host Target -> Draft push over NVSHMEM IBGDA (issue #376).
 
-``DT_TARGET_REMOTE_IBGDA=1`` (default 0): after a cross-host verify wave the
-Target's publish kernel (``csrc/dt_ring_ibgda.cu``) puts the committed hidden
-rows and the 4096-byte v2 record straight into the owner Draft's memory from
+``DT_TARGET_REMOTE_IBGDA`` (default 1, issue #385; ``=0`` turns it off):
+after a cross-host verify wave the Target's publish kernel
+(``csrc/dt_ring_ibgda.cu``) puts the committed hidden rows and the
+4096-byte v2 record straight into the owner Draft's memory from
 the verify stream; the Draft's ring worker polls the record's seq word (the
 NVSHMEM signal) like a same-host ring and returns a credit word after its
 landing copy.  The CPU publisher hand-off, the slot-ready record, the RDMA
@@ -11,6 +12,17 @@ for these waves.  A wave the IBGDA ring cannot take (ring or quota credit,
 landing geometry, any launch ineligibility) takes today's path; the two
 rings of a pair never carry the same wave, and each ring keeps one transport
 for its whole life.
+
+The path needs a team (below), which forms whole or not at all: every member
+sees the same environment and method, and NVSHMEM's collective init needs
+them all.  With no team a deployment starts on today's path and one log
+line names why: no Target-Draft pair crosses hosts or the hosts cannot be
+given equal PE counts (dt_launcher.topology.ibgda_team_env prints it);
+``DT_RING_CONFIRMATION=1``, or a method other than DFlash (``join``); a
+cross-host process outside ``DT_IBGDA_TEAM`` (``check_cross_host``).  The
+heap placement needs neither ``/dev/gdrdrv`` (NVSHMEM's GDRCopy is off) nor
+an InfiniBand device on a process without a cross-host pair (the HCA is
+resolved only for a member).
 
 Team (premise P1: fixed at launch, no dynamic join): every Draft and every
 Target export rank that has a cross-host pair, plus idle "pad" Targets
@@ -77,13 +89,7 @@ from sglang.srt.speculative.dt_direct_ring import (
 
 logger = logging.getLogger(__name__)
 
-REMOTE_IBGDA = os.environ.get("DT_TARGET_REMOTE_IBGDA", "0") == "1"
-if REMOTE_IBGDA and ring_confirmation_enabled():
-    # push_k re-bases an IBGDA record's rows onto the Draft's landing quota,
-    # so the Target-pool range a Coordinator confirmation names can never
-    # match it (_ring_record_task_matches); the legacy confirmation loop
-    # keeps the verbs path.
-    raise RuntimeError("DT_TARGET_REMOTE_IBGDA=1 requires DT_RING_CONFIRMATION=0")
+REMOTE_IBGDA = os.environ.get("DT_TARGET_REMOTE_IBGDA", "1") == "1"
 # Landing quota per (Target, Draft) pair, a FIFO byte ring of packed rows.
 QUOTA_BYTES = 64 << 20
 _CREDIT_PAGE = mmap.PAGESIZE
@@ -139,18 +145,33 @@ def _team_spec() -> list[tuple[str, str]]:
 
 
 def is_member(instance_id: str) -> bool:
-    """Whether this process joins the team (flag on)."""
+    """Whether the launcher lists this process in the team (flag on)."""
 
     return REMOTE_IBGDA and any(name == instance_id for name, _ in _team_spec())
 
 
-def require_member(instance_id: str) -> None:
-    """A process with a cross-host pair must be a member under the flag."""
+_FELL_BACK = False
+
+
+def _fall_back(instance_id: str, reason: str) -> None:
+    """The one log line of a process whose cross-host pairs keep the verbs path."""
+
+    global _FELL_BACK
+    if not _FELL_BACK:
+        _FELL_BACK = True
+        logger.warning(
+            "IBGDA off for %s, cross-host pairs take the verbs path: %s",
+            instance_id, reason,
+        )
+
+
+def check_cross_host(instance_id: str) -> None:
+    """A process with a cross-host pair: fall back when it is not a member."""
 
     if REMOTE_IBGDA and not is_member(instance_id):
-        raise RuntimeError(
-            f"DT_TARGET_REMOTE_IBGDA=1: cross-host {instance_id} is not in the "
-            "launcher's IBGDA team (dt_launcher.topology.ibgda_team_env)"
+        _fall_back(
+            instance_id,
+            "not in DT_IBGDA_TEAM (dt_launcher prints why it formed no team)",
         )
 
 
@@ -247,7 +268,9 @@ def wait_uid(instance_id: str, hca: str) -> bytes:
         time.sleep(0.5)
 
 
-def join(instance_id: str, device: int, hca: str | None = None) -> IbgdaTeam | None:
+def join(
+    instance_id: str, device: int, hca: str | None = None, *, dflash: bool
+) -> IbgdaTeam | None:
     """Join the team at startup when this process is a member (flag on).
 
     ``hca`` defaults to the verbs path's choice for ``device``; it is resolved
@@ -255,6 +278,18 @@ def join(instance_id: str, device: int, hca: str | None = None) -> IbgdaTeam | N
     """
 
     if not is_member(instance_id):
+        return None
+    if ring_confirmation_enabled():
+        # push_k re-bases an IBGDA record's rows onto the Draft's landing
+        # quota, so the Target-pool range a Coordinator confirmation names
+        # can never match it (_ring_record_task_matches).
+        _fall_back(instance_id, "DT_RING_CONFIRMATION=1")
+        return None
+    if not dflash:
+        # The IBGDA ring carries kernel-published waves, which only DFlash
+        # publishes (dt_target _stage_dflash_ring_publish*); a standalone
+        # Target has no feature pool and would never join.
+        _fall_back(instance_id, "only DFlash publishes kernel ring records")
         return None
     if hca is None:
         from sglang.srt.speculative.dt_rdma import closest_ib_device

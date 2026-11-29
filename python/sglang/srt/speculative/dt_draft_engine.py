@@ -1554,7 +1554,9 @@ class FlashMTPDraftEngine:
             # IBGDA team (issue #376): joined before registration, so the
             # blocking collective init runs before any heartbeat.
             dt_ring_ibgda.join(
-                self.instance_id, _index(self._canonical_draft_device(self.device))
+                self.instance_id,
+                _index(self._canonical_draft_device(self.device)),
+                dflash=self._is_dflash,
             )
             self._client.pool = self._kv_pool
             self._client.register_draft(timeout_s=registration_timeout_s)
@@ -3169,7 +3171,7 @@ class FlashMTPDraftEngine:
         )
         from sglang.srt.speculative import dt_ring_ibgda
 
-        dt_ring_ibgda.require_member(self.instance_id)
+        dt_ring_ibgda.check_cross_host(self.instance_id)
         ibgda = dt_ring_ibgda.team()
         if ibgda is not None and registration.target_instance_id in ibgda.pe:
             # The pair's IBGDA ring beside the verbs ring (issue #376): the
