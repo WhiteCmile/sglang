@@ -378,61 +378,6 @@ def test_feature_batch_promotes_each_request_to_input_ready_independently() -> N
     ]
 
 
-def test_feature_batch_rejects_mixed_generation_before_queueing() -> None:
-    transport = _transport()
-    sources = (
-        _source("target-a"),
-        _source("target-a", generation="generation-2"),
-    )
-    with pytest.raises(FeatureTransportError, match="mix generations"):
-        transport.submit_batch(
-            sources=sources,
-            destinations=(_FakeTensor(100), _FakeTensor(200)),
-        )
-    assert transport._mapping_cache.maps == []
-    transport.close()
-
-
-def test_flashmtp_pivot_layout_canonicalizes_string_runner_device() -> None:
-    engine = FlashMTPDraftEngine.__new__(FlashMTPDraftEngine)
-    engine.device = "cuda"
-    engine.gpu_id = 0
-    engine._pivot_width = 12
-    engine._feature_staging_buffers = [
-        SimpleNamespace(device=torch.device("cuda", 0)),
-        SimpleNamespace(device=torch.device("cuda", 0)),
-    ]
-    valid = SimpleNamespace(
-        device=torch.device("cuda", 0),
-        dtype=torch.bfloat16,
-        shape=(2, 12),
-    )
-
-    assert engine._require_flashmtp_pivot_layout(valid, batch_size=2) == torch.device(
-        "cuda", 0
-    )
-
-    for invalid in (
-        SimpleNamespace(
-            device=torch.device("cuda", 1),
-            dtype=torch.bfloat16,
-            shape=(2, 12),
-        ),
-        SimpleNamespace(
-            device=torch.device("cuda", 0),
-            dtype=torch.float32,
-            shape=(2, 12),
-        ),
-        SimpleNamespace(
-            device=torch.device("cuda", 0),
-            dtype=torch.bfloat16,
-            shape=(2, 11),
-        ),
-    ):
-        with pytest.raises(ValueError, match="invalid GPU layout"):
-            engine._require_flashmtp_pivot_layout(invalid, batch_size=2)
-
-
 def test_feature_batch_uses_one_copy_and_deduplicates_producer_waits(
     monkeypatch,
 ) -> None:

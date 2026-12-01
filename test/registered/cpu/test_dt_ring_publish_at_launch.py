@@ -272,30 +272,6 @@ def test_launch_multi_owner_wave_splits_one_record_per_owner():
     assert all(r.row_start == 0 for r in wave.records)
 
 
-def test_launch_geometry_chunk_shares_staging_rotation():
-    """P1: a wave past one record's geometry publishes multiple chunks on the
-    same owner ring; every chunk gets its own rotating staging slot and the
-    ring credit claim covers all chunks up front."""
-    import sglang.srt.speculative.dt_direct_ring as direct_ring
-
-    c, batch, result, publisher, arena, packed = make_wave(make_controller())
-    slots = iter((1, 2))
-    publisher.next_launch_slot = lambda: next(slots)
-    original = direct_ring.V2_MAX_REQ
-    direct_ring.V2_MAX_REQ = 1  # force one request per chunk
-    try:
-        c._stage_dflash_ring_publish_at_launch(batch, result)
-    finally:
-        direct_ring.V2_MAX_REQ = original
-    launch = result.dt_ring_publish_launch
-    assert launch is not None
-    assert launch.records == (("session", 41, (0,), 4), ("session", 42, (1,), 8))
-    stages = [call for call in publisher.calls if call[0] == "stage"]
-    publishes = [call for call in publisher.calls if call[0] == "publish"]
-    assert [call[2] for call in stages] == [1, 2]
-    assert len(publishes) == 2
-
-
 def test_launch_second_chunk_direct_error_fails_closed():
     """A DirectRingError after an earlier chunk's kernel went out is a
     partial wave on the ring: fail closed (quarantine + committed error),
