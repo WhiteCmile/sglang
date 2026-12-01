@@ -1384,15 +1384,13 @@ class FlashMTPDraftEngine:
         # Coordinator confirmation: (tasks, candidates, result_slot).
         self._held_ring_pushes: list = []
         # §7.1 kernel-published records carry request-id hashes only; this
-        # ledger maps them back.  Populated at bootstrap admission; only
-        # needed (and built) when kernel publication is enabled.
+        # ledger maps them back.  Populated at bootstrap admission.
         from sglang.srt.speculative.dt_direct_ring import (
-            RING_PUBLISH,
             RING_PUBLISH_AT_LAUNCH,
             NativeRidLedger,
         )
 
-        self._rid_ledger = NativeRidLedger() if RING_PUBLISH else None
+        self._rid_ledger = NativeRidLedger()
         # Ring tombstones (zero destination triples for rows that ended in
         # their wave) exist only in launch-published records: park staging
         # runs after result processing and never publishes finished rows.

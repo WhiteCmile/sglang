@@ -22,7 +22,7 @@ the Draft, page-aligned regions):
               last), 64-byte producer event IPC handle, msgpack DraftTask
   last pages  ``capacity`` INPUT_READY words written by the Draft GPU stream
 
-With DT_RING_PUBLISH=1 a verify wave can instead be published by a GPU
+A verify wave can instead be published by a GPU
 kernel (csrc/dt_ring_publish.cu via RingGpuPublisher): a same-stride 4096-byte
 record with a 128-byte header (u64 seq released last with system scope), a
 56-entry request table, and a 512-token array, discriminated by version=2 at
@@ -84,12 +84,11 @@ STATE_REGISTERED = 2
 STATE_SERVING = 3
 STATE_CLOSED = 4
 
-# §7.1 GPU ring publish (DT_RING_PUBLISH=1).  Kernel-written 4096-byte
+# §7.1 GPU ring publish.  Kernel-written 4096-byte
 # records share the ring with the CPU-written msgpack entries above: an
 # entry is a v2 record when the u32 at byte offset 12 is V2_VERSION (old
 # entries keep the high half of the source offset there, always 0 because
 # source allocations are smaller than 4 GiB — enforced by RingGpuPublisher).
-RING_PUBLISH = os.environ.get("DT_RING_PUBLISH", "1") == "1"
 # Q15b (DT_RING_PUBLISH_AT_LAUNCH=1, default on since issue #343): eligible
 # deferred verify waves enqueue the publish kernel on the verify stream at
 # launch, right behind the verify forward, instead of from host park one
@@ -511,8 +510,6 @@ class RingGpuPublisher:
         block_size: int,
         row_bytes: int,
     ) -> None:
-        if not RING_PUBLISH:
-            raise DirectRingError("RingGpuPublisher requires DT_RING_PUBLISH=1")
         if int(writer._ring.header[H_SOURCE_LENGTH_HI]) != 0:
             # v2 records share the ring with old entries; the discriminator
             # (u32 at byte 12) collides with a nonzero source offset high word.

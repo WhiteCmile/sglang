@@ -1,4 +1,4 @@
-"""CUDA extension loader for the §7.1 GPU ring publish kernel (DT_RING_PUBLISH=1).
+"""CUDA extension loader for the §7.1 GPU ring publish kernel.
 
 Builds ``csrc/dt_ring_publish.cu`` with nvcc at first use and loads it with
 ctypes — the same pattern as ``_build_worker_library`` for

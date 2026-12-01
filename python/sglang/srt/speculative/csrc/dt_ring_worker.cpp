@@ -150,7 +150,7 @@ struct EntryHeader {
 };
 static_assert(sizeof(EntryHeader) == 64, "ring entry header must be 64 bytes");
 
-// §7.1 kernel-published record (DT_RING_PUBLISH=1): same 4096-byte stride,
+// §7.1 kernel-published record: same 4096-byte stride,
 // u64 seq released last by the GPU, version word 2 at byte 12 (old entries
 // keep 0 there because the source allocation is < 4 GiB).  The producer
 // event handle sits at byte 3976, written by the Target CPU before launch.

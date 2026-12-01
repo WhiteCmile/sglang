@@ -1,4 +1,4 @@
-// DT V2 §7.1 GPU ring publish kernel (DT_RING_PUBLISH=1).
+// DT V2 §7.1 GPU ring publish kernel.
 //
 // One non-resident 1-block kernel fills a full 4096-byte ring record for one
 // verify wave and publishes the seq word last with system-scope release

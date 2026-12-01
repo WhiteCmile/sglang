@@ -797,12 +797,6 @@ class DTTargetController:
         # proof (_poll_direct_ring_reads), the authenticated remote push
         # proof (_consume_remote_source_proof) and owner revocation do.
         self._direct_sent: set[str] = set()
-        # §7.1 GPU ring publish (DT_RING_PUBLISH=1): eligible verify waves go
-        # out as kernel-written ring records; under ring confirmation the
-        # Coordinator confirmation tasks are built by a deferred cleanup off
-        # the park critical path, confirmation-free the cleanup registers the
-        # rounds in the local ledger and retains their catch-up copies.
-        self._ring_publish = os.environ.get("DT_RING_PUBLISH", "1") == "1"
         # P4 (DT_RING_CONFIRMATION=0, issue #329): confirmation-free Target,
         # same flag and SSOT as the Draft engine and the Coordinator router.
         # Ring rounds carry their own dispatch (the ring record the Draft
@@ -1559,17 +1553,14 @@ class DTTargetController:
         slot_id, generation, rows = reservation
         try:
             rows.copy_(packed_hidden)
-            if getattr(self, "_ring_publish", False):
-                events = getattr(self, "_slot_ready_events", None)
-                if events is None:
-                    events = self._slot_ready_events = {}
-                ready_event = events.get(slot_id)
-                if ready_event is None:
-                    ready_event = events[slot_id] = torch.cuda.Event(
-                        interprocess=True
-                    )
-            else:
-                ready_event = torch.cuda.Event(interprocess=True)
+            events = getattr(self, "_slot_ready_events", None)
+            if events is None:
+                events = self._slot_ready_events = {}
+            ready_event = events.get(slot_id)
+            if ready_event is None:
+                ready_event = events[slot_id] = torch.cuda.Event(
+                    interprocess=True
+                )
             ready_event.record()
         except Exception:
             pool.quarantine_reserved(slot_id, generation)
@@ -1656,8 +1647,8 @@ class DTTargetController:
         deferred_prefill = deferred and getattr(
             batch_result, "dt_deferred_prefill_feature_stage", False
         )
-        # With DT_RING_PUBLISH on, deferred verify waves carry no per-wave
-        # broadcast: every rank derives identical commit specs from its own
+        # Deferred verify waves carry no per-wave broadcast: every rank
+        # derives identical commit specs from its own
         # batch state and ledger dicts; only the export rank publishes.
         # Every other wave class keeps the broadcast.  The no-broadcast path
         # is restricted to same-host direct-ring operation, the configuration
@@ -1666,7 +1657,6 @@ class DTTargetController:
             deferred
             and not deferred_prefill
             and not self.is_eagle3
-            and getattr(self, "_ring_publish", False)
             and self.is_persistent
             and self.candidate_transport == "cuda-ipc"
             and self._direct_ring
@@ -1684,10 +1674,9 @@ class DTTargetController:
         ):
             self._ring_publish_blocked_logged = True
             logger.warning(
-                "ring publish local_verify blocked: eagle3=%s flag=%s "
+                "ring publish local_verify blocked: eagle3=%s "
                 "accept_lens=%s bonus=%s seq_lens=%s",
                 self.is_eagle3,
-                getattr(self, "_ring_publish", False),
                 getattr(getattr(batch_result, "accept_lens", None), "device", None),
                 getattr(getattr(draft_input, "bonus_tokens", None), "device", None),
                 getattr(getattr(draft_input, "new_seq_lens", None), "device", None),
@@ -1791,7 +1780,6 @@ class DTTargetController:
                 packet = (specs_local, None, False)
                 export_block = False
         elif (            self.is_export_rank
-            and getattr(self, "_ring_publish", False)
             and not deferred
             and not self.is_eagle3
             and feature_chunks is not None
@@ -8004,8 +7992,6 @@ class DTTargetController:
     def _ring_publish_publisher(self, draft_session_id: str):
         """Return the GPU publish channel for one serving owner ring, or None."""
 
-        if not getattr(self, "_ring_publish", False):
-            return None
         publisher = getattr(self, "_ring_publishers", {}).get(draft_session_id)
         if publisher is not None:
             return publisher
@@ -8110,7 +8096,6 @@ class DTTargetController:
             or not self.is_persistent
             or self.candidate_transport != "cuda-ipc"
             or not self._direct_ring
-            or not getattr(self, "_ring_publish", False)
         ):
             return None
         draft_input = getattr(batch_result, "next_draft_input", None)
@@ -8707,7 +8692,6 @@ class DTTargetController:
             or not self.is_persistent
             or self.candidate_transport != "cuda-ipc"
             or not self._direct_ring
-            or not getattr(self, "_ring_publish", False)
             or not staged_meta
         ):
             return _skip("config")
