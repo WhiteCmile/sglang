@@ -136,22 +136,6 @@ class DraftKvP2pTransport:
                 reservation,
             )
 
-    def invalidate_peer(self, peer_instance_id: str) -> None:
-        with self._lock:
-            self._raise_if_admission_fenced_locked()
-            invalidated = self._executor.submit(
-                self._invalidate_peer_if_healthy, peer_instance_id
-            )
-        # Keep mapping retirement in the same FIFO as transfers.  In
-        # particular, never invalidate a generation still referenced by a
-        # preceding copy callback.
-        invalidated.result()
-
-    def _invalidate_peer_if_healthy(self, peer_instance_id: str) -> None:
-        with self._lock:
-            self._raise_if_admission_fenced_locked()
-        self._mapping_cache.invalidate(peer_instance_id)
-
     def quarantine(self) -> None:
         """Permanently fence migration GPU work without releasing resources.
 

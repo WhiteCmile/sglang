@@ -318,10 +318,6 @@ class _RingMapping:
         start = self.entries_offset + index * ENTRY_BYTES
         return self.raw[start : start + ENTRY_HEADER_BYTES].view(np.uint32)
 
-    def entry_bytes(self, index: int, offset: int, length: int) -> bytes:
-        start = self.entries_offset + index * ENTRY_BYTES + offset
-        return self.raw[start : start + length].tobytes()
-
     def write_entry_bytes(self, index: int, offset: int, data: bytes) -> None:
         start = self.entries_offset + index * ENTRY_BYTES + offset
         self.raw[start : start + len(data)] = np.frombuffer(data, dtype=np.uint8)
@@ -495,7 +491,7 @@ class RingGpuPublisher:
     """Target-side §7.1 kernel publication channel over one ring.
 
     The scheduler's per-wave work shrinks to: per-request scalar stores into
-    a device-mapped staging buffer (``stage_request``), one CPU pre-write of
+    a device-mapped staging buffer (``stage_requests``), one CPU pre-write of
     the producer-event handle, a credit check, and one kernel launch
     (``publish``).  The kernel fills the whole 4096-byte record from the
     staging buffer and the on-GPU tensors and releases seq with system scope.
@@ -612,28 +608,6 @@ class RingGpuPublisher:
         self._stg_u8[entries_offset : entries_offset + len(packed)] = np.frombuffer(
             packed, dtype=np.uint8
         )
-
-    def stage_request(
-        self,
-        batch_slot: int,
-        *,
-        rid: str,
-        round_id: int,
-        attempt: int,
-        owner_epoch: int,
-        token_src: int,
-    ) -> None:
-        """One pinned 32-byte store; no CUDA API, no sync."""
-
-        value = self._hash_by_rid.get(rid)
-        if value is None:
-            value = rid_hash(rid)
-            self._hash_by_rid[rid] = value
-        base = batch_slot * 4  # u64 element index of this slot's entry
-        self._stg_u64[base] = value
-        self._stg_u64[base + 1] = (round_id & 0xFFFFFFFF) | (attempt << 32)
-        self._stg_u64[base + 2] = owner_epoch
-        self._stg_u64[base + 3] = token_src
 
     def publish(
         self,
@@ -1442,8 +1416,6 @@ class DraftRingWorker:
         lib.dt_ring_worker_ready_drain.restype = ctypes.c_int64
         lib.dt_ring_worker_ready_consume.argtypes = [vp, u64]
         lib.dt_ring_worker_ready_consume.restype = None
-        lib.dt_ring_worker_consumed_seq_address.argtypes = [vp, i32]
-        lib.dt_ring_worker_consumed_seq_address.restype = u64
         lib.dt_ring_worker_wait_copy_events.argtypes = [vp, u64, vp, vp, u32]
         lib.dt_ring_worker_wait_copy_events.restype = i32
         lib.dt_ring_worker_landing_release.argtypes = [vp, u32, u32, u64]
@@ -1470,7 +1442,6 @@ class DraftRingWorker:
         if not self._handle:
             raise DirectRingError("native ring worker could not be created")
         self._endpoints: dict[int, DraftRingEndpoint] = {}
-        self._consumed_words: dict[int, ctypes.c_uint64] = {}
         self.probe = native_probe(lib, "ring_worker")
         if self.probe is not None:
             lib.dt_ring_worker_set_probe(self._handle, self.probe.handle)
@@ -1667,20 +1638,6 @@ class DraftRingWorker:
     def endpoint(self, ring_id: int):
         return self._endpoints[ring_id]
 
-    def consumed_seq(self, ring_id: int) -> int:
-        """The last ring seq the worker consumed on ``ring_id`` (0: none).
-
-        The word's address is looked up once (under the worker lock); reads
-        after that take no lock."""
-
-        word = self._consumed_words.get(ring_id)
-        if word is None:
-            address = self._lib.dt_ring_worker_consumed_seq_address(self._handle, ring_id)
-            if not address:
-                raise DirectRingError(f"ring {ring_id} is not attached")
-            word = self._consumed_words[ring_id] = ctypes.c_uint64.from_address(address)
-        return word.value
-
     def seal(self, landing_index: int) -> int:
         return int(self._lib.dt_ring_worker_seal(self._handle, landing_index))
 
@@ -1707,7 +1664,6 @@ class DraftRingWorker:
         rc = int(self._lib.dt_ring_worker_destroy(self._handle))
         self._handle = None
         self._endpoints.clear()
-        self._consumed_words.clear()  # the words died with their rings
         if self.probe is not None:
             self.probe.close()
         return rc
