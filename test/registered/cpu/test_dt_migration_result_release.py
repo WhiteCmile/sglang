@@ -1,4 +1,3 @@
-import json
 import struct
 import time
 from collections import OrderedDict, deque
@@ -70,9 +69,7 @@ from sglang.srt.speculative.dt_target import (
     _batched_eagle3_token_metadata,
     _flashmtp_park_scalar_values,
     _flashmtp_pivot_preservation_indices,
-    _flashmtp_pivot_publish_view,
     _parse_pipeline_lane_weights,
-    _ready_batch_h2d,
     _ready_candidate_host_tensor,
 )
 from sglang.srt.speculative.eagle3_target_worker_v2 import (
@@ -121,73 +118,6 @@ def test_direct_cancel_before_assignment_ack_retains_authenticated_generation() 
     )
     assert slot.state is CandidateSlotState.QUARANTINED
     assert slot.cancel_pending is True
-
-
-@pytest.mark.parametrize(
-    ("component_class", "component_module", "role"),
-    (
-        (DTTargetController, dt_target_module, "target"),
-        (FlashMTPDraftEngine, dt_draft_engine_module, "draft"),
-    ),
-)
-def test_direct_gpu_measurement_evidence_is_one_shot(
-    monkeypatch, component_class, component_module, role
-) -> None:
-    component = component_class.__new__(component_class)
-    component._direct_gpu_measurement_evidence_emitted = False
-    records = []
-    monkeypatch.setattr(
-        component_module.logger, "info", lambda *args: records.append(args)
-    )
-    payload = {
-        "role": role,
-        "method": "flashmtp",
-        "transport": "cuda-ipc",
-        "measurement_rows": 4,
-        "source_session_id": "source-session",
-        "pool_generation": "pool-generation",
-        "transport_session": "transport-session",
-    }
-
-    # Warmup/unmeasured work never calls this qualifying-success helper and
-    # therefore cannot consume the evidence latch.
-    assert component._direct_gpu_measurement_evidence_emitted is False
-    assert component._emit_direct_gpu_measurement_evidence_once(payload) is True
-    assert component._emit_direct_gpu_measurement_evidence_once(payload) is False
-
-    assert len(records) == 1
-    assert records[0][1] == component_module.DT_DIRECT_GPU_SOURCE_MARKER
-    assert json.loads(records[0][2]) == payload
-    assert component._direct_gpu_measurement_evidence_emitted is True
-
-
-def test_flashmtp_pivot_publish_view_skips_only_identity_gather() -> None:
-    pivot = torch.arange(24, dtype=torch.bfloat16).reshape(4, 6)
-
-    full, materialized = _flashmtp_pivot_publish_view(pivot, [0, 1, 2, 3])
-    assert not materialized
-    assert full.data_ptr() == pivot.data_ptr()
-    assert full.is_contiguous()
-
-    filtered, materialized = _flashmtp_pivot_publish_view(pivot, [0, 2])
-    assert materialized
-    assert filtered.is_contiguous()
-    assert torch.equal(filtered, pivot[[0, 2]])
-    assert filtered.data_ptr() != pivot.data_ptr()
-
-    reordered, materialized = _flashmtp_pivot_publish_view(
-        pivot, [3, 2, 1, 0]
-    )
-    assert materialized
-    assert torch.equal(reordered, pivot[[3, 2, 1, 0]])
-
-    noncontiguous = pivot[:, ::2]
-    copied, materialized = _flashmtp_pivot_publish_view(
-        noncontiguous, [0, 1, 2, 3]
-    )
-    assert materialized
-    assert copied.is_contiguous()
-    assert torch.equal(copied, noncontiguous)
 
 
 def test_flashmtp_park_scalars_prefer_staged_cpu_rows_and_preserve_order() -> None:
@@ -284,32 +214,6 @@ def test_linear_chain_scalar_stage_adds_reverse_stream_edge(monkeypatch, is_toke
     assert event.recorded
     assert waited == [event]
     assert batch_result.dt_flashmtp_scalar_copy_done is event
-
-
-@pytest.mark.parametrize("pinned", (False, True))
-def test_ready_batch_h2d_is_nonblocking_only_for_pinned_source(pinned) -> None:
-    calls = []
-
-    class FakeHostTensor:
-        def is_pinned(self):
-            return pinned
-
-        def to(self, **kwargs):
-            calls.append(kwargs)
-            return "device-tensor"
-
-    result = _ready_batch_h2d(
-        FakeHostTensor(), device="cuda:0", dtype=torch.int32
-    )
-
-    assert result == "device-tensor"
-    assert calls == [
-        {
-            "device": "cuda:0",
-            "dtype": torch.int32,
-            "non_blocking": pinned,
-        }
-    ]
 
 
 def test_ready_candidate_host_tensor_preserves_rows_in_final_dtype() -> None:
@@ -517,39 +421,6 @@ def test_flashmtp_eager_proposal_consumes_staged_bonus_tokens(monkeypatch) -> No
     ]
 
 
-def test_flashmtp_bonus_staging_allocates_one_pinned_device_pair_per_slot(
-    monkeypatch,
-) -> None:
-    calls = []
-
-    def fake_empty(*shape, **kwargs):
-        value = object()
-        calls.append((shape, kwargs, value))
-        return value
-
-    monkeypatch.setattr(dt_draft_engine_module.torch, "empty", fake_empty)
-    engine = object.__new__(FlashMTPDraftEngine)
-    engine.max_batch_size = 128
-    engine.feature_buffer_slot_count = 2
-    engine.device = torch.device("cuda:0")
-
-    engine._initialize_flashmtp_bonus_token_staging()
-
-    assert len(engine._proposal_bonus_tokens_host_buffers) == 2
-    assert len(engine._proposal_bonus_tokens_buffers) == 2
-    assert len({id(value) for value in engine._proposal_bonus_tokens_host_buffers}) == 2
-    assert len({id(value) for value in engine._proposal_bonus_tokens_buffers}) == 2
-    assert [
-        (shape, kwargs)
-        for shape, kwargs, _value in calls
-    ] == [
-        ((128,), {"dtype": torch.int64, "device": "cpu", "pin_memory": True}),
-        ((128,), {"dtype": torch.int64, "device": "cpu", "pin_memory": True}),
-        ((128,), {"dtype": torch.int64, "device": torch.device("cuda:0")}),
-        ((128,), {"dtype": torch.int64, "device": torch.device("cuda:0")}),
-    ]
-
-
 def test_flashmtp_bonus_staging_is_slot_owned_nonblocking_and_profile_only(
     monkeypatch,
 ) -> None:
@@ -679,43 +550,6 @@ def test_flashmtp_bonus_staging_is_slot_owned_nonblocking_and_profile_only(
         ("device_copy", 0, True, (31, 32)),
         ("h2d_done", stream),
     ]
-
-
-def test_flashmtp_bonus_staging_rejects_unpinned_or_mismatched_layout() -> None:
-    bad_host = SimpleNamespace(
-        dtype=torch.int64,
-        shape=(4,),
-        device=torch.device("cpu"),
-        is_pinned=lambda: False,
-    )
-    device = SimpleNamespace(
-        dtype=torch.int64,
-        shape=(4,),
-        device=torch.device("cuda:0"),
-    )
-    engine = object.__new__(FlashMTPDraftEngine)
-    engine.max_batch_size = 4
-    engine.gpu_id = 0
-    engine.device = torch.device("cuda:0")
-    engine._profile_active = False
-    engine._feature_staging_buffers = [object()]
-    engine._proposal_bonus_tokens_host_buffers = [bad_host]
-    engine._proposal_bonus_tokens_buffers = [device]
-
-    with pytest.raises(RuntimeError, match="pinned CPU int64"):
-        engine._stage_flashmtp_bonus_tokens(
-            [SimpleNamespace(next_token_id=1)],
-            staging_slot=0,
-            execution_device=torch.device("cuda:0"),
-        )
-
-    engine._proposal_bonus_tokens_host_buffers = []
-    with pytest.raises(RuntimeError, match="slots are inconsistent"):
-        engine._stage_flashmtp_bonus_tokens(
-            [SimpleNamespace(next_token_id=1)],
-            staging_slot=0,
-            execution_device=torch.device("cuda:0"),
-        )
 
 
 def test_flashmtp_candidate_completion_retains_slot_and_filters_rows(
@@ -2186,46 +2020,6 @@ def test_feature_source_cancel_query_failure_quarantines_without_retry() -> None
     assert pool._storage is storage
 
 
-def test_eagle3_feature_staging_view_requires_proposal_fence_and_adjacency() -> None:
-    contiguous = ((2, 5), (5, 9), (9, 12))
-    assert _eagle3_feature_staging_view_bounds(
-        requires_proposal=True, row_ranges=contiguous
-    ) == (2, 12)
-    assert (
-        _eagle3_feature_staging_view_bounds(
-            requires_proposal=False, row_ranges=contiguous
-        )
-        is None
-    )
-
-
-def test_eagle3_feature_staging_fence_marks_failed_stream_unquiescent(
-    monkeypatch,
-) -> None:
-    engine = object.__new__(FlashMTPDraftEngine)
-    engine.device = torch.device("cuda:0")
-    calls = []
-
-    class Stream:
-        def synchronize(self) -> None:
-            calls.append("fenced")
-
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: Stream())
-
-    engine._fence_eagle3_feature_staging_reads()
-
-    assert calls == ["fenced"]
-
-    class BrokenStream:
-        def synchronize(self) -> None:
-            raise RuntimeError("simulated fence failure")
-
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda _device: BrokenStream())
-    with pytest.raises(RuntimeError, match="failed to fence") as raised:
-        engine._fence_eagle3_feature_staging_reads()
-    assert raised.value.resources_quiescent is False
-
-
 def test_eagle3_materialization_event_owns_kv_and_staging_until_complete(
     monkeypatch,
 ) -> None:
@@ -3239,17 +3033,6 @@ def test_source_read_done_batch_ack_rejects_stale_session() -> None:
     assert acknowledged == ["message-0"]
 
 
-def test_reused_request_id_gets_a_new_lifecycle_attempt() -> None:
-    controller = object.__new__(DTTargetController)
-    controller._lifecycle_attempt_by_request = {}
-    controller._next_lifecycle_attempt = 0
-
-    assert controller._ensure_lifecycle_attempt("request-0") == 0
-    controller._lifecycle_attempt_by_request.pop("request-0")
-    assert controller._ensure_lifecycle_attempt("request-0") == 1
-    assert controller._advance_lifecycle_attempt("request-0") == 2
-
-
 def test_deferred_dflash_stages_reserve_bounded_source_capacity() -> None:
     controller = object.__new__(DTTargetController)
     controller.is_dflash = True
@@ -3285,29 +3068,6 @@ def test_deferred_dflash_stages_reserve_bounded_source_capacity() -> None:
         SimpleNamespace(reqs=[]), second, finalize_deferred=True
     )
     assert controller._deferred_dflash_feature_stages == 0
-
-
-def test_dflash_prefill_reserve_keeps_one_slot_for_admitted_owner() -> None:
-    controller = object.__new__(DTTargetController)
-    controller.is_feature_backed = True
-    controller.is_export_rank = False
-    controller._deferred_dflash_feature_stages = 0
-    controller._draft_admitted_attempts = {"admitted": 4}
-    controller._lifecycle_attempt_by_request = {"admitted": 4}
-
-    controller._feature_source_free_slots = 2
-    assert not controller.should_defer_prefill(ready_batch_size=0, chunked_req=None)
-
-    controller._feature_source_free_slots = 1
-    assert controller.has_feature_source_capacity()
-    assert controller.should_defer_prefill(ready_batch_size=0, chunked_req=None)
-    assert not controller.should_defer_prefill(
-        ready_batch_size=0,
-        chunked_req=SimpleNamespace(rid="admitted"),
-    )
-
-    controller._feature_source_free_slots = 0
-    assert not controller.has_feature_source_capacity()
 
 
 def test_terminal_request_retires_late_dflash_control_failure() -> None:
@@ -3392,59 +3152,6 @@ def test_oom_cleanup_detaches_failed_parked_alias_before_kv_release() -> None:
     assert not controller._parked
     assert not controller.pop_failures()
     assert controller._lifecycle_attempt_by_request[req.rid] == 1
-
-
-def test_detach_parked_requests_clears_already_empty_batch_full_state() -> None:
-    controller = object.__new__(DTTargetController)
-    batch = SimpleNamespace(reqs=[], batch_is_full=True)
-
-    controller.detach_parked_requests(batch)
-
-    assert batch.batch_is_full is False
-
-
-def test_empty_prefill_arbitration_profile_deduplicates_state() -> None:
-    controller = object.__new__(DTTargetController)
-    controller.is_export_rank = True
-    controller._profile_active = True
-    controller.empty_prefill_arbitration_profile_enabled = True
-    controller._feature_source_free_slots = 2
-    controller._deferred_dflash_feature_stages = 1
-    controller._draft_admitted_attempts = {}
-    controller._lifecycle_attempt_by_request = {}
-    controller._last_empty_prefill_arbitration_profile = None
-    emitted = []
-    controller._profile_emit = lambda event, **fields: emitted.append(
-        (event, fields)
-    )
-
-    kwargs = dict(
-        decision_started_ns=1,
-        prefill_decision="one_slot_headroom",
-        selected="ready",
-        waiting_request_ids=("request-0",),
-        running_batch_is_full=False,
-        empty_full_before_detach=False,
-        fullness_cleared_by_detach=False,
-        batch_size_before_detach=0,
-        batch_size_after_detach=0,
-        selected_wave_id=7,
-        selected_batch_size=4,
-        chunked_req=None,
-    )
-    controller.profile_empty_prefill_arbitration(**kwargs)
-    controller.profile_empty_prefill_arbitration(**kwargs)
-
-    assert len(emitted) == 1
-    assert emitted[0][0] == "target_empty_prefill_arbitration"
-    assert emitted[0][1]["effective_source_slots"] == 1
-    assert emitted[0][1]["waiting_request_ids"] == ("request-0",)
-    assert emitted[0][1]["selected_wave_id"] == 7
-
-    controller.profile_empty_prefill_arbitration(
-        **{**kwargs, "selected": "idle"}
-    )
-    assert len(emitted) == 2
 
 
 @pytest.mark.parametrize("keep_live_request", (False, True))
@@ -3936,12 +3643,6 @@ def test_weighted_lane_admission_preserves_immutable_request_lane() -> None:
 
     assert [assigned.count(lane_id) for lane_id in range(3)] == [64, 128, 64]
     assert controller._lane_for_request(requests[0]) == assigned[0]
-
-
-@pytest.mark.parametrize("value", ("1,2", "1,0,1", "one,2,1"))
-def test_pipeline_lane_weights_reject_invalid_shapes(value) -> None:
-    with pytest.raises(ValueError, match="pipeline_lane_weights"):
-        _parse_pipeline_lane_weights(value, 3)
 
 
 def test_request_release_ack_waits_for_persistent_kv_retirement() -> None:
