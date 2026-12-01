@@ -78,7 +78,6 @@ class FakeSocket:
 
 def make_arena(socket=None):
     arena = object.__new__(TargetCandidateArena)
-    arena._ring_debug = None
     arena._pending_acks = deque()
     arena._pending_ack_keys = set()
     arena._completion_socket = socket if socket is not None else FakeSocket()
@@ -141,6 +140,10 @@ class TestPollBoundedDrain:
         arena = make_arena(socket)
         drained = arena.poll_completion_notices(max_messages=1000, max_ns=1)
         assert drained == 0  # all malformed; nothing accepted
+        # The wall-clock cap ends the drain with the peer's backlog still
+        # queued; only the cap can leave messages behind here, since
+        # max_messages covers the whole queue.
+        assert socket.recv_queue and len(socket.recv_queue) < len(garbage)
 
 
 ROW_WIDTH = 8
