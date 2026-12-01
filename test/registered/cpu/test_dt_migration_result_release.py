@@ -2924,7 +2924,7 @@ def test_source_read_done_batch_queues_one_reliable_ack() -> None:
     controller._consume_source_read_done = consume
     controller._flush_reliable_outbox = lambda: flushes.append(True)
 
-    events, _receive_parts = controller._poll_export_rank()
+    events, _receive_parts = controller._control_phase_export_rank()
     assert events == []
     assert validated == list(entries)
     assert consumed == [(entry, False, True) for entry in entries]

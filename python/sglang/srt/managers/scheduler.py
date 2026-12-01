@@ -1886,11 +1886,11 @@ class Scheduler(
                 batch_result = None
 
             if self.dt_target_controller is not None:
-                # P3 (DT_TARGET_POLL_SPLIT, issue #328): the poll's control
-                # half — Coordinator I/O, flush, releases, read proofs, expiry
-                # — runs here, after launch and before the previous wave's
-                # result processing, while the GPU holds up to two waves.
-                # No-op with the flag off and on non-export ranks.
+                # P3 (issue #328): the poll's control half — Coordinator I/O,
+                # flush, releases, read proofs, expiry — runs here, after
+                # launch and before the previous wave's result processing,
+                # while the GPU holds up to two waves.  No-op on non-export
+                # ranks.
                 self.dt_target_controller.control_phase()
 
             # Process the last batch

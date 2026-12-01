@@ -1,9 +1,9 @@
-"""P3 (issue #328, DT_TARGET_POLL_SPLIT=1): the per-loop poll splits into a
+"""P3 (issue #328): the per-loop poll splits into a
 loop-head ready_sync (completion snapshot + arena poll + mark-ready, no
 Coordinator I/O or cleanup before the READY snapshot) and a post-launch,
 TP0-only control phase (Coordinator recv, flush, ring cleanup, releases,
 read proofs, expiry).  The control phase's TP-relevant events ride the next
-ready_sync packet ahead of its fresh events, preserving the unsplit poll's
+ready_sync packet ahead of its fresh events, preserving the poll's
 Coordinator-before-arena apply order on every rank.
 """
 
@@ -15,9 +15,8 @@ import sglang.srt.speculative.dt_target as dt_target_module
 from sglang.srt.speculative.dt_target import DTTargetController
 
 
-def _bare_controller(*, split: bool) -> DTTargetController:
+def _bare_controller() -> DTTargetController:
     controller = object.__new__(DTTargetController)
-    controller._target_poll_split = split
     controller.is_export_rank = True
     controller._profile_active = False
     controller._profile_emit = lambda *args, **kwargs: None
@@ -81,27 +80,8 @@ def _control_stubs(controller, calls, events):
     return arena
 
 
-def test_poll_split_off_keeps_monolith_and_control_phase_noop() -> None:
-    controller = _bare_controller(split=False)
-    marker = [("ready", "t0", (b"x", 11, 5))]
-    calls = []
-    controller._poll_export_rank = lambda: (calls.append("poll") or marker, {})
-    controller._poll_ring_completions = lambda: calls.append("completions")
-    controller._recv_coordinator_events = lambda out: calls.append("zmq_recv")
-
-    controller.ready_sync()
-    assert calls == ["poll"]
-
-    controller.control_phase()
-    assert calls == ["poll"], "control phase must be a no-op with the flag off"
-
-    # poll() stays the unsplit entry point (event_loop_normal).
-    controller.poll()
-    assert calls == ["poll", "poll"]
-
-
 def test_poll_split_ready_sync_defers_coordinator_io_to_control_phase() -> None:
-    controller = _bare_controller(split=True)
+    controller = _bare_controller()
     calls = []
     controller._ring_publish_pending = deque([object()])
     _control_stubs(controller, calls, [])
@@ -139,7 +119,7 @@ def test_poll_split_ready_sync_defers_coordinator_io_to_control_phase() -> None:
 def test_poll_split_control_events_ride_next_ready_sync_in_order(
     monkeypatch,
 ) -> None:
-    controller = _bare_controller(split=True)
+    controller = _bare_controller()
     packets = []
 
     def fake_broadcast(packet, rank, group, src):
