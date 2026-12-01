@@ -184,8 +184,6 @@ def _select_candidate_rows(rows: torch.Tensor, indices: list[int]) -> torch.Tens
     index_cpu = torch.tensor(indices, dtype=torch.int64, pin_memory=True)
     index = index_cpu.to(rows.device, non_blocking=True)
     return rows.index_select(0, index)
-# Queue candidate pushes behind the proposal at launch and let the Target
-# observe READY from GPU-written host records (dt_candidate_p2p).
 DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # Draft redesign D11 (issue #280): the redesign switches below and D3/D4's
 # DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
