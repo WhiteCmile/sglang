@@ -129,7 +129,6 @@ def test_ring_rounds_send_no_result_and_count_relayed_only():
     engine._persistent_requests = {}
     engine._draft_model_runner = None
     engine._last_queue_delay_ns = engine._last_batch_size = 0
-    engine._available_direct_proposal_admission = lambda: 1
     engine._maybe_log_draft_stats = lambda _pending: None
     updates, sent = [], []
     engine._client = SimpleNamespace(update_capacity=updates.append)

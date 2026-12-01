@@ -189,12 +189,7 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
 # DFlash stage requires the earlier ones (checked in __init__), so the
 # legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
-# DT_DRAFT_SEND_LOOP=0 DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1
-# DT_DRAFT_ADMISSION= DT_DRAFT_SLOT_DECOUPLE=0.
-# Draft redesign D1 (issue #270): DFlash scratch is per batch, not per staging
-# slot, so a row is never held behind the batch that owns its landing buffer
-# (no compute-busy, no submit-time seal; the ring worker seals on overflow).
-DRAFT_SLOT_DECOUPLE = os.environ.get("DT_DRAFT_SLOT_DECOUPLE", "1") == "1"
+# DT_DRAFT_SEND_LOOP=0 DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1.
 # Draft redesign D5 (issue #274): a native thread owns the Coordinator socket
 # (dt_control.DraftControlLoop, issue #288) and the DFlash loop's idle tail
 # waits on the native wake word (dt_wake) for the same poll interval, so a
@@ -221,32 +216,10 @@ DRAFT_LATE_FREEZE_MARGIN_NS = (
 # One executing plus one submitted Draft compute batch.
 DRAFT_COMPUTE_DEPTH = 2
 RING_RETIRED_LIMIT = 65536
-# cuda-ipc proposal admission bound.  The direct path carries no result-slot
-# pool, so this explicit credit replaces the admission accounting the pool
-# used to provide (issue #42); 64 is the validated dev operating point.
-DEFAULT_DIRECT_PROPOSAL_ADMISSION_LIMIT = 64
-# Draft redesign D2 (§5.3): DT_DRAFT_ADMISSION=bound drops that credit.  The
-# batch bound (max_batch_size rows, feature_buffer_max_tokens) plus the KV and
-# req-row fit at ring admission are then the only proposal admission limits.
-DRAFT_ADMISSION_BOUND = os.environ.get("DT_DRAFT_ADMISSION", "bound") == "bound"
 # Draft redesign D7b (issue #295): freeze the Draft process's warm heap.  A full
 # (generation-2) collection scans the whole heap with the scheduler loop stopped
 # (0.36-0.54 s at r56); ~0.93 M of its objects exist before serving starts
 # (imported code) and serving adds only ~10 k.
-
-
-def _resolve_direct_proposal_admission_limit() -> int:
-    """Resolve the cuda-ipc proposal admission bound.
-
-    Unset reproduces the validated 64; DT_DIRECT_PROPOSAL_ADMISSION_LIMIT
-    overrides it for experiments without touching launch argv.
-    """
-
-    env_limit = os.environ.get("DT_DIRECT_PROPOSAL_ADMISSION_LIMIT")
-    limit = int(env_limit) if env_limit else DEFAULT_DIRECT_PROPOSAL_ADMISSION_LIMIT
-    if limit <= 0:
-        raise ValueError("direct_proposal_admission_limit must be positive")
-    return limit
 
 
 # Provisional deadline for a §7.1 ring-record task; its Coordinator
@@ -565,7 +538,8 @@ class InputReadyFeature:
     row_range: tuple[int, int]
     ready_ns: int
     # W7b mark, emitted only in the profile: passed over while its staging
-    # slot was compute-busy (never set under DT_DRAFT_SLOT_DECOUPLE).
+    # slot was compute-busy (EAGLE3/standalone only; DFlash has no
+    # compute-busy staging).
     slot_busy_blocked: bool = False
     # Native ingress: the READY seq of a READY-table row (0: none).
     ready_seq: int = 0
@@ -623,7 +597,7 @@ class PendingDFlashCompletion:
     handoff_ns: int = 0
     clock_slot: int = -1
     clock_done: torch.cuda.Event | None = None
-    # DT_DRAFT_SLOT_DECOUPLE: owns per-batch scratch batch_seq % depth (-1: off).
+    # D1 (DFlash only): owns per-batch scratch batch_seq % depth (-1: off).
     batch_seq: int = -1
     # Profile-only submit stage marks and nested parts (issue #306).
     submit_marks: dict[str, int] | None = None
@@ -642,9 +616,6 @@ class PendingEagle3Completion:
     candidates: torch.Tensor | None = None
     candidate_rows_cpu: torch.Tensor | None = None
     result_slot: int | None = None
-    # True while the completion owns one direct proposal-admission credit
-    # (cuda-ipc standalone path; acquired at batch submit).
-    admission_credit: bool = False
 
 
 @dataclass(slots=True)
@@ -683,10 +654,6 @@ class PendingCandidatePush:
     cancelled: bool = False
     # False for a dropped ring copy whose round was already reported.
     coordinator_result: bool = True
-    # True while the push owns one direct proposal-admission credit, returned
-    # when the GPU push completion retires it.  Launch-time early pushes and
-    # cancellation tombstones hold no credit.
-    admission_credit: bool = False
 
 
 STANDALONE_DRAFT_DECODE_GRAPH_BATCH_SIZES = (
@@ -1020,8 +987,8 @@ def target_major(tasks: list[PendingDraftTask]) -> list[PendingDraftTask]:
 class FlashMTPDraftEngine:
     """One-GPU DT engine with the existing independent continuous batch queue."""
 
-    # DT_DRAFT_SLOT_DECOUPLE (DFlash only) and the sequence of its next
-    # per-batch scratch owner; class defaults keep __new__ fixtures legacy.
+    # Per-batch DFlash scratch ownership (D1) and the sequence of its next
+    # scratch owner; class defaults keep __new__ fixtures on the non-DFlash shape.
     _slot_decouple = False
     _dflash_batch_seq = 0
     # DT_DRAFT_CONTROL_LOOP (DFlash only): the scheduler wake word, or None
@@ -1160,7 +1127,7 @@ class FlashMTPDraftEngine:
         self._is_dflash = self.profile.method == "dflash"
         self._is_eagle3 = self.profile.method == "eagle3"
         self._is_feature_backed = self._is_dflash or self._is_eagle3
-        self._slot_decouple = DRAFT_SLOT_DECOUPLE and self._is_dflash
+        self._slot_decouple = self._is_dflash
         self._persistent = self.profile.method in {
             "standalone",
             "dflash",
@@ -1259,14 +1226,6 @@ class FlashMTPDraftEngine:
         self._source_done_batch_remaining: dict[str, set[str]] = {}
         self._pull_done_applied_ids: set[str] = set()
         self._free_result_slots = deque(range(result_slot_count))
-        self.direct_proposal_admission_limit = (
-            _resolve_direct_proposal_admission_limit()
-        )
-        # Credits held by published-but-incomplete cuda-ipc waves.  This is an
-        # independent counter, not derived from any deque: every acquire must
-        # be balanced by exactly one release (push completion, held-push drop,
-        # or exception).
-        self._direct_proposal_admission_inflight = 0
         self._result_sequence = 0
         self._result_pool_generation = uuid.uuid4().hex
         self._source_done_sequence = 0
@@ -1394,19 +1353,11 @@ class FlashMTPDraftEngine:
         if not self._ring_confirmation and not self._ring_dest_region:
             # Confirmation-free, the region is a v2 row's only destination.
             raise ValueError("DT_RING_CONFIRMATION=0 requires DT_RING_DEST_REGION=1")
-        # Draft redesign D7: the READY-table consumer builds on D1 (no
-        # compute-busy), D2 (no credit) and D4 (no confirmation) and has no
-        # path for their legacy modes.
+        # Draft redesign D7: the READY-table consumer builds on D4 (no
+        # confirmation) and has no path for its legacy mode.
         self._native_ingress = self._is_dflash
-        if self._native_ingress and (
-            not self._slot_decouple
-            or not DRAFT_ADMISSION_BOUND
-            or self._ring_confirmation
-        ):
-            raise ValueError(
-                "native ingress requires DT_DRAFT_SLOT_DECOUPLE=1, "
-                "DT_DRAFT_ADMISSION=bound and DT_RING_CONFIRMATION=0"
-            )
+        if self._native_ingress and self._ring_confirmation:
+            raise ValueError("native ingress requires DT_RING_CONFIRMATION=0")
         # Draft redesign D8: the send loop extends the publish worker, hands
         # its DONE wake to the control loop's wake word, and produces the
         # landing releases the native ingress consumes.
@@ -2107,7 +2058,7 @@ class FlashMTPDraftEngine:
         ]
         self._free_feature_staging_slots.extend(range(self.feature_buffer_slot_count))
         # Proposal metadata and pinned candidate rows: one set per staging
-        # slot, or per in-flight batch under DT_DRAFT_SLOT_DECOUPLE.
+        # slot, or per in-flight DFlash batch (D1 scratch depth).
         scratch_count = (
             DRAFT_COMPUTE_DEPTH
             if self._slot_decouple
@@ -2656,7 +2607,7 @@ class FlashMTPDraftEngine:
                     # promoted here, at the next point the loop already
                     # passes, instead of after the tail and the next
                     # iteration's head (issue #195). Observing completion
-                    # late leaves its admission credit reserved and, under
+                    # late leaves its admission reservation held and, under
                     # load, costs a full busy-stretch of this loop thread.
                     self._loop_stage(
                         "poll_feature_batches", self._poll_feature_batches
@@ -2996,7 +2947,7 @@ class FlashMTPDraftEngine:
                 self._ring_landing = landing
                 # Every per-staging-slot scratch list (proposal metadata, pinned
                 # candidate rows, ...) gets entries for the landing slots too;
-                # under DT_DRAFT_SLOT_DECOUPLE they are per batch instead.
+                # for DFlash they are per batch instead.
                 for name, value in list(vars(self).items()):
                     if (
                         self._slot_decouple
@@ -4470,10 +4421,6 @@ class FlashMTPDraftEngine:
         (reason, head), i.e. at most about the selection rate.
         """
 
-        available_credit = (
-            None if DRAFT_ADMISSION_BOUND
-            else self._available_direct_proposal_admission()
-        )
         signature = (reason, head_transfer_id)
         if signature == getattr(self, "_last_ring_admission_profile_state", None):
             return
@@ -4487,7 +4434,6 @@ class FlashMTPDraftEngine:
             head_transfer_id=head_transfer_id,
             available_rows=available_rows,
             available_kv=available_kv,
-            available_credit=available_credit,
         )
 
     def _free_landing(self, index: int) -> None:
@@ -5729,21 +5675,14 @@ class FlashMTPDraftEngine:
         persistent_prefill_token_count = 0
         reserves_result_slot = False
         result_slot_available = not self._proposal_admission_blocked()
-        # The cuda-ipc credit is a hard per-request bound: each proposal task
-        # queued below claims one of the remaining units, so a pull wave stops
-        # at the limit instead of reserving one unit and then expanding past
-        # it when its feature batch promotes into INPUT_READY entries.
-        admission_units_left = (
-            self._available_direct_proposal_admission()
-            if self.candidate_transport == "cuda-ipc" and not DRAFT_ADMISSION_BOUND
-            else 0
-        )
 
         def proposal_blocked(task) -> bool:
             if not task.requires_proposal:
                 return False
             if self.candidate_transport == "cuda-ipc":
-                return not DRAFT_ADMISSION_BOUND and admission_units_left <= 0
+                # Under the batch bound the direct path has no admission
+                # resource to run out of.
+                return False
             return not reserves_result_slot and not result_slot_available
 
         stop_reason = "queue_exhausted"
@@ -5885,7 +5824,6 @@ class FlashMTPDraftEngine:
             )
             if task.requires_proposal:
                 reserves_result_slot = True
-                admission_units_left -= 1
             if self._persistent:
                 selected_handles.add(task.draft_kv_handle)
                 if getattr(self, "continuous_batching", False):
@@ -5977,23 +5915,12 @@ class FlashMTPDraftEngine:
         Ring admission, INPUT_READY proposal entries, and pending
         feature/FlashMTP/DFlash/EAGLE3 completions each reserve one unit until
         their wave publishes (the same terms the result-pool accounting used).
-        The cuda-ipc credit is a hard per-request bound, so its pending
-        feature batches reserve one unit per proposal task — promotion into
-        INPUT_READY then swaps units 1:1 and cannot expand past the limit.
-        The mmap pool keeps the per-batch reservation it always had.
         """
 
-        if self.candidate_transport == "cuda-ipc":
-            pending_feature = sum(
-                bool(item.task.requires_proposal)
-                for batch in self._pending_feature_batches
-                for item in batch.pending
-            )
-        else:
-            pending_feature = sum(
-                any(item.task.requires_proposal for item in batch.pending)
-                for batch in self._pending_feature_batches
-            )
+        pending_feature = sum(
+            any(item.task.requires_proposal for item in batch.pending)
+            for batch in self._pending_feature_batches
+        )
         return pending_feature + sum(
             bool(entry.pending.task.requires_proposal)
             for entry in getattr(self, "_input_ready_features", ())
@@ -6015,55 +5942,18 @@ class FlashMTPDraftEngine:
             0, len(self._free_result_slots) - self._dflash_admission_reserved()
         )
 
-    def _acquire_direct_proposal_admission(self) -> None:
-        """Hold one cuda-ipc proposal-admission credit for a published wave."""
-        if DRAFT_ADMISSION_BOUND:
-            return  # no credit lifecycle under the batch bound
-        self._direct_proposal_admission_inflight += 1
-
-    def _release_direct_proposal_admission(self) -> None:
-        """Return one wave's credit; every holder must release exactly once."""
-        if DRAFT_ADMISSION_BOUND:
-            return
-        if self._direct_proposal_admission_inflight <= 0:
-            raise RuntimeError("direct proposal admission credit underflow")
-        self._direct_proposal_admission_inflight -= 1
-
-    def _available_direct_proposal_admission(self) -> int:
-        """cuda-ipc proposal-admission credits left for scheduling decisions.
-
-        Independent replacement for the admission bound the result-slot pool
-        used to give the direct path (issue #42): the configured limit minus
-        credits held by published-but-incomplete waves minus the same
-        submitted-work reservations the pool accounting subtracted.  The base
-        is an explicit counter, never a deque length.
-        """
-
-        available = (
-            self.direct_proposal_admission_limit
-            - self._direct_proposal_admission_inflight
-        )
-        if self._uses_direct_gpu_source:
-            available -= self._dflash_admission_reserved()
-        return max(0, available)
-
     def _proposal_admission_blocked(self) -> bool:
         """Whether one more proposal wave is admission-blocked right now."""
         if self.candidate_transport == "cuda-ipc":
-            return (
-                not DRAFT_ADMISSION_BOUND
-                and self._available_direct_proposal_admission() <= 0
-            )
+            # The direct path has no admission resource: the batch bound is
+            # the only proposal limit (design §5.3).
+            return False
         return self._available_dflash_result_slots() <= 0
 
     def _proposal_wave_buffer_exhausted(self) -> bool:
         """Raw per-wave publish buffer exhaustion (no reservation accounting)."""
         if self.candidate_transport == "cuda-ipc":
-            return (
-                not DRAFT_ADMISSION_BOUND
-                and self._direct_proposal_admission_inflight
-                >= self.direct_proposal_admission_limit
-            )
+            return False
         return not self._free_result_slots
 
     @torch.inference_mode()
@@ -7675,13 +7565,12 @@ class FlashMTPDraftEngine:
         staging_slot_counts: tuple[int, ...] = (),
         candidates: torch.Tensor | None = None,
         result_slot: int | None = None,
-        admission_credit: bool = False,
     ) -> None:
         """Keep persistent KV and slot buffers owned until GPU/D2H completion.
 
         EAGLE3 retains its feature slots. AR has no feature staging and instead
-        reserves a result slot (mmap) or proposal-admission credit (cuda-ipc),
-        using the same completion/release machinery.
+        reserves a result slot (mmap), using the same completion/release
+        machinery.
         """
         host_rows = None
         if candidates is not None and self.candidate_transport == "mmap":
@@ -7698,7 +7587,6 @@ class FlashMTPDraftEngine:
             candidates=candidates,
             candidate_rows_cpu=host_rows,
             result_slot=result_slot,
-            admission_credit=admission_credit,
         )
         try:
             if host_rows is not None:
@@ -7779,15 +7667,10 @@ class FlashMTPDraftEngine:
             ]
             candidate_rows_cpu = getattr(completion, "candidate_rows_cpu", None)
             result_slot = getattr(completion, "result_slot", None)
-            admission_credit = getattr(completion, "admission_credit", False)
             push_active = [task for task in active if task.transfer_id not in early]
             if active and not push_active and completion.candidates is not None:
                 if result_slot is not None:
                     self._free_result_slots.append(result_slot)
-                if admission_credit:
-                    # Every live task was early-pushed at launch; no publish
-                    # will claim the completion's credit.
-                    self._release_direct_proposal_admission()
             elif active:
                 if completion.candidates is None:
                     self._publish_materialization_successes(active)
@@ -7816,12 +7699,9 @@ class FlashMTPDraftEngine:
                                 else rows.numpy().tobytes()
                             ),
                             result_slot=result_slot,
-                            admission_credit=admission_credit,
                         )
             elif result_slot is not None:
                 self._free_result_slots.append(result_slot)
-            elif admission_credit:
-                self._release_direct_proposal_admission()
             for task in cancelled:
                 self._retire_cancelled_transfer_identity(task)
                 self._release_persistent_request(task.draft_kv_handle)
@@ -7887,8 +7767,8 @@ class FlashMTPDraftEngine:
             )
         # staging_slots is per entry, parallel to row_ranges.  Temporary H2D
         # staging (proposal metadata, candidate rows) is indexed by slot; any
-        # slot this batch owns is valid, so use the first.  Under
-        # DT_DRAFT_SLOT_DECOUPLE it is indexed by batch_seq % depth instead:
+        # slot this batch owns is valid, so use the first.  For DFlash it is
+        # indexed by batch_seq % depth instead:
         # the depth gate and FIFO retirement free that scratch first.
         slots_used = tuple(dict.fromkeys(staging_slots))
         staging_slot_counts = tuple(
@@ -9273,18 +9153,12 @@ class FlashMTPDraftEngine:
         expected_extend_graph_replays = 1
         decode_graph_replays = 0
         result_slot = None
-        admission_credit = False
         try:
             if getattr(self, "continuous_batching", False):
                 if self.candidate_transport == "mmap":
                     # The mmap completion path indexes its pinned host result
                     # buffer by this slot; the direct path carries no pooled id.
                     result_slot = self._free_result_slots.popleft()
-                else:
-                    # The direct path holds a proposal-admission credit for the
-                    # whole submit→publish→push lifetime instead (issue #42).
-                    self._acquire_direct_proposal_admission()
-                    admission_credit = True
             states = [self._prepare_persistent_task(task) for task in tasks]
             oversized_bootstrap = (
                 len(tasks) == 1
@@ -9505,10 +9379,8 @@ class FlashMTPDraftEngine:
                     None,
                     candidates=candidates,
                     result_slot=result_slot,
-                    admission_credit=admission_credit,
                 )
                 result_slot = None  # ownership moved to the completion
-                admission_credit = False
             else:
                 candidate_bytes = None
                 if self.candidate_transport == "mmap":
@@ -9526,8 +9398,6 @@ class FlashMTPDraftEngine:
                     self._release_persistent_request(task.draft_kv_handle)
                 if result_slot is not None:
                     self._free_result_slots.append(result_slot)
-                if admission_credit:
-                    self._release_direct_proposal_admission()
             else:
                 self._quarantined_feature_draft_handles.update(
                     task.draft_kv_handle for task in tasks
@@ -11256,9 +11126,8 @@ class FlashMTPDraftEngine:
     def _submit_candidate_push(self, tasks, push_candidates, *, result_slot) -> None:
         """Submit one direct candidate push and track it until completion.
 
-        The caller's proposal-admission credit moves to the recorded push.  A
-        failed submit transfers nothing: the pooled slot (if any) returns here
-        and the caller must release the credit.
+        A failed submit transfers nothing: the pooled slot (if any) returns
+        here and the caller keeps ownership.
         """
 
         try:
@@ -11276,7 +11145,6 @@ class FlashMTPDraftEngine:
                 tasks=list(tasks),
                 result_slot=result_slot,
                 candidates=push_candidates,
-                admission_credit=result_slot is None,
             )
         )
         if self._profile_candidate_push_submit:
@@ -11442,13 +11310,11 @@ class FlashMTPDraftEngine:
                 if task.transfer_id in self._cancelled_ids:
                     self._retire_cancelled_transfer_identity(task)
             if not live_tasks:
-                # Every task cancelled: retire the result slot or admission
-                # credit like a failed submit.  A live task keeps its credit
-                # and its push.  Direct pushes carry no pooled slot (None).
+                # Every task cancelled: retire the result slot like a failed
+                # submit.  A live task keeps its slot and its push.  Direct
+                # pushes carry no pooled slot (None).
                 if result_slot is not None:
                     self._free_result_slots.append(result_slot)
-                else:
-                    self._release_direct_proposal_admission()
                 continue
             # Push the adopted Coordinator copies: they carry the candidate
             # destinations the provisional record tasks lacked.  Gather the
@@ -11464,16 +11330,9 @@ class FlashMTPDraftEngine:
                     self._direct_tasks_by_transfer.get(task.transfer_id, task)
                     for task in live_tasks
                 ]
-                try:
-                    self._submit_candidate_push(
-                        adopted, rows, result_slot=result_slot
-                    )
-                except Exception:
-                    # The held entry is already dropped; its credit leaves
-                    # with the push only on a successful submit.
-                    if result_slot is None:
-                        self._release_direct_proposal_admission()
-                    raise
+                self._submit_candidate_push(
+                    adopted, rows, result_slot=result_slot
+                )
         self._held_ring_pushes = remaining
 
     def _ring_destination_ref(self, task, resolved):
@@ -11548,7 +11407,6 @@ class FlashMTPDraftEngine:
         candidates: bytes | torch.Tensor,
         *,
         result_slot: int | None = None,
-        admission_credit: bool = False,
     ) -> None:
         from dt_protocol import (
             PROTOCOL_VERSION,
@@ -11561,81 +11419,66 @@ class FlashMTPDraftEngine:
         publish_started_ns = time.monotonic_ns() if profile else 0
         for task in tasks:
             self._cancelled_ids.discard(task.transfer_id)
-        credit_held = False
         if result_slot is not None:
             slot_id = result_slot
         elif self.candidate_transport == "cuda-ipc":
             # The direct path publishes GPU→GPU into Target-owned candidate
             # destinations; there is no Draft-side result buffer to lease, so
-            # the wave carries no pooled slot id.  It instead holds one
-            # proposal-admission credit from here until its push retires
-            # (unless the caller already holds the wave's credit).
+            # the wave carries no pooled slot id.
             slot_id = None
-            if not admission_credit:
-                self._acquire_direct_proposal_admission()
-            credit_held = True
         else:
             slot_id = self._free_result_slots.popleft()
         if self.candidate_transport == "cuda-ipc":
-            # The credit this call holds leaves only with a queued push or a
-            # held wave; a raise before either means it is still owned here.
-            try:
-                if self._candidate_push_transport is None:
-                    raise RuntimeError("direct candidate push transport is unavailable")
-                if not isinstance(candidates, torch.Tensor):
-                    raise TypeError("direct candidate return requires GPU tensor rows")
-                push_candidates = candidates.contiguous()
-                # §7.1 record tasks adopt their Coordinator copy (destination,
-                # scheduling metadata) at confirmation; hold the wave's whole
-                # push while any of its tasks is still unconfirmed.  The
-                # destination itself arrives earlier through the ring's
-                # destination region.
-                tasks = [
-                    self._direct_tasks_by_transfer.get(task.transfer_id, task)
-                    for task in tasks
-                ]
-                if any(
-                    task.candidate_destination is None and task.direct_ring_seq
-                    for task in tasks
-                ):
-                    from msgspec.structs import replace
+            if self._candidate_push_transport is None:
+                raise RuntimeError("direct candidate push transport is unavailable")
+            if not isinstance(candidates, torch.Tensor):
+                raise TypeError("direct candidate return requires GPU tensor rows")
+            push_candidates = candidates.contiguous()
+            # §7.1 record tasks adopt their Coordinator copy (destination,
+            # scheduling metadata) at confirmation; hold the wave's whole
+            # push while any of its tasks is still unconfirmed.  The
+            # destination itself arrives earlier through the ring's
+            # destination region.
+            tasks = [
+                self._direct_tasks_by_transfer.get(task.transfer_id, task)
+                for task in tasks
+            ]
+            if any(
+                task.candidate_destination is None and task.direct_ring_seq
+                for task in tasks
+            ):
+                from msgspec.structs import replace
 
-                    resolved = []
-                    missing = False
-                    for task in tasks:
-                        if task.candidate_destination is None and task.direct_ring_seq:
-                            destination = self._resolve_ring_destination(task)
-                            if destination is None:
-                                missing = True
-                                break
-                            resolved.append(
-                                replace(task, candidate_destination=destination)
-                            )
-                        else:
-                            resolved.append(task)
-                    if missing:
-                        self._held_ring_pushes.append(
-                            (tasks, push_candidates, slot_id)
+                resolved = []
+                missing = False
+                for task in tasks:
+                    if task.candidate_destination is None and task.direct_ring_seq:
+                        destination = self._resolve_ring_destination(task)
+                        if destination is None:
+                            missing = True
+                            break
+                        resolved.append(
+                            replace(task, candidate_destination=destination)
                         )
-                        self._profile_ring_push_held(tasks, "region_missing")
-                        return
-                    tasks = resolved
-                if any(
-                    task.candidate_destination is None
-                    and task.direct_ring_seq
-                    and task.transfer_id in self._unconfirmed_direct
-                    for task in tasks
-                ):
-                    self._held_ring_pushes.append((tasks, push_candidates, slot_id))
-                    self._profile_ring_push_held(tasks, "unconfirmed")
+                    else:
+                        resolved.append(task)
+                if missing:
+                    self._held_ring_pushes.append(
+                        (tasks, push_candidates, slot_id)
+                    )
+                    self._profile_ring_push_held(tasks, "region_missing")
                     return
-                self._submit_candidate_push(
-                    tasks, push_candidates, result_slot=slot_id
-                )
-            except Exception:
-                if credit_held:
-                    self._release_direct_proposal_admission()
-                raise
+                tasks = resolved
+            if any(
+                task.candidate_destination is None
+                and task.direct_ring_seq
+                and task.transfer_id in self._unconfirmed_direct
+                for task in tasks
+            ):
+                self._held_ring_pushes.append((tasks, push_candidates, slot_id))
+                self._profile_ring_push_held(tasks, "unconfirmed")
+                return
+            self._submit_candidate_push(tasks, push_candidates, result_slot=slot_id)
             return
         if not isinstance(candidates, bytes):
             raise TypeError("mmap candidate return requires serialized bytes")
@@ -11773,7 +11616,7 @@ class FlashMTPDraftEngine:
         self, pending, producer_completion_observed_ns: int, *, notice: bool = True
     ) -> None:
         """The bookkeeping of one completed direct push: notices, the
-        Coordinator result, credit and identity retirement.  Shared by the
+        Coordinator result, result-slot and identity retirement.  Shared by the
         legacy event poll and the D9 PUSH_DONE absorb, which passes the send
         loop's own observation of the completion.  ``notice`` False: rows the
         send loop pushed, which always wrote a completion record (and whose
@@ -11833,10 +11676,6 @@ class FlashMTPDraftEngine:
             self._send_result(message)
         if pending.result_slot is not None:
             self._free_result_slots.append(pending.result_slot)
-        elif getattr(pending, "admission_credit", False):
-            # The wave's admission credit returns only when its GPU push
-            # completion retires here.
-            self._release_direct_proposal_admission()
         early = getattr(self, "_early_pushed_ids", ())
         for task in pending.tasks:
             # A push queued at launch can retire before its completion
@@ -12449,13 +12288,11 @@ class FlashMTPDraftEngine:
             received_tasks=self._received_tasks,
             capacity_sequence=self._capacity_sequence,
             max_pending_tasks=self.max_pending_tasks,
-            # Under the batch bound there is no result-row resource; report
-            # the constant the Coordinator registers with (router.py, which
-            # only stores this field).
+            # The direct path has no result-row resource to count; report the
+            # constant the Coordinator registers with (router.py, which only
+            # stores this field).
             free_result_rows=(
                 self.max_pending_tasks
-                if self.candidate_transport == "cuda-ipc" and DRAFT_ADMISSION_BOUND
-                else self._available_direct_proposal_admission() * self.max_batch_size
                 if self.candidate_transport == "cuda-ipc"
                 else (
                     self._available_dflash_result_slots() * self.max_batch_size
