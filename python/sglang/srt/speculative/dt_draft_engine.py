@@ -189,12 +189,11 @@ def _select_candidate_rows(rows: torch.Tensor, indices: list[int]) -> torch.Tens
 GPU_READY_RECORD = os.environ.get("DT_GPU_READY_RECORD", "1") == "1"
 PUSH_COMPLETION_RECORD = os.environ.get("DT_PUSH_COMPLETION_RECORD", "1") == "1"
 DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
-# Draft redesign D11 (issue #280): the redesign switches below, D6's
-# DT_DRAFT_INGRESS (dt_direct_ring) and D3/D4's DT_RING_CONFIRMATION
-# (dt_protocol) default to the new path.  Each later DFlash stage requires
-# the earlier ones (checked in __init__), so the legacy loop is selected by
-# setting them back together: DT_DRAFT_SCHEDULER= DT_DRAFT_SEND_LOOP=0
-# DT_DRAFT_INGRESS= DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1
+# Draft redesign D11 (issue #280): the redesign switches below and D3/D4's
+# DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
+# DFlash stage requires the earlier ones (checked in __init__), so the
+# legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
+# DT_DRAFT_SEND_LOOP=0 DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1
 # DT_DRAFT_ADMISSION= DT_DRAFT_SLOT_DECOUPLE=0 (and DT_DRAFT_GC= for the old
 # heap; DT_COORDINATOR_GC= in the Coordinator).
 # Draft redesign D1 (issue #270): DFlash scratch is per batch, not per staging
@@ -574,7 +573,7 @@ class InputReadyFeature:
     # W7b mark, emitted only in the profile: passed over while its staging
     # slot was compute-busy (never set under DT_DRAFT_SLOT_DECOUPLE).
     slot_busy_blocked: bool = False
-    # DT_DRAFT_INGRESS=native: the READY seq of a READY-table row (0: none).
+    # Native ingress: the READY seq of a READY-table row (0: none).
     ready_seq: int = 0
 
 
@@ -619,7 +618,7 @@ class PendingDFlashCompletion:
     reconcile_prepare_phase_ns: tuple[int, ...]
     prior_unfinished_proposal_count: int
     prior_candidate_copy_pending_count: int
-    # DT_DRAFT_INGRESS=native: (ring id, record seq) of each READY-table row
+    # Native ingress: (ring id, record seq) of each READY-table row
     # with a landing placement; their placements are released at retire.
     ready_rows: tuple[tuple[int, int], ...] = ()
     # Profile-only D0 stamps (issue #269): selection start, membership fixed,
@@ -1034,7 +1033,7 @@ class FlashMTPDraftEngine:
     # DT_DRAFT_CONTROL_LOOP (DFlash only): the scheduler wake word, or None
     # for the legacy socket polling and idle sleep.
     _wake = None
-    # DT_DRAFT_INGRESS=native (DFlash only): rows come from the native READY
+    # Native ingress (DFlash only): rows come from the native READY
     # queue (design §5.1 DRAIN/FREEZE), not from mailbox takes.
     _native_ingress = False
     _ready_pending = ()
@@ -1415,16 +1414,14 @@ class FlashMTPDraftEngine:
         # Draft redesign D7: the READY-table consumer builds on D1 (no
         # compute-busy), D2 (no credit) and D4 (no confirmation) and has no
         # path for their legacy modes.
-        from sglang.srt.speculative.dt_direct_ring import DRAFT_INGRESS_NATIVE
-
-        self._native_ingress = DRAFT_INGRESS_NATIVE and self._is_dflash
+        self._native_ingress = self._is_dflash
         if self._native_ingress and (
             not self._slot_decouple
             or not DRAFT_ADMISSION_BOUND
             or self._ring_confirmation
         ):
             raise ValueError(
-                "DT_DRAFT_INGRESS=native requires DT_DRAFT_SLOT_DECOUPLE=1, "
+                "native ingress requires DT_DRAFT_SLOT_DECOUPLE=1, "
                 "DT_DRAFT_ADMISSION=bound and DT_RING_CONFIRMATION=0"
             )
         # Draft redesign D8: the send loop extends the publish worker, hands
@@ -1437,7 +1434,7 @@ class FlashMTPDraftEngine:
             and self.candidate_transport == "cuda-ipc"
         ):
             raise ValueError(
-                "DT_DRAFT_SEND_LOOP=1 requires DT_DRAFT_INGRESS=native, "
+                "DT_DRAFT_SEND_LOOP=1 requires native ingress, "
                 "DT_DRAFT_CONTROL_LOOP=1 and the cuda-ipc candidate transport"
             )
         # Draft redesign D10: the v2 scheduler gates on the send loop's
@@ -1515,9 +1512,6 @@ class FlashMTPDraftEngine:
         # after its Coordinator copy (even after retirement) must not re-run.
         self._seen_transfers: set[str] = set()
         self._seen_transfer_order: deque[str] = deque()
-        # Pure cache of rid -> FNV hash for the per-row ring-record
-        # cross-check; cleared when it grows past the seen-transfer window.
-        self._rid_hash_cache: dict[str, int] = {}
         self._capacity_sequence = 0
         self._client = None
         try:
@@ -3207,7 +3201,6 @@ class FlashMTPDraftEngine:
         """Attach registered rings, take worker-completed entries, admit them."""
 
         from dt_protocol import DraftTask, DraftTaskKind
-        from sglang.srt.speculative.dt_direct_ring import RingRecordV2, rid_hash
 
         worker = self._ring_worker
         if worker is not None:
@@ -3234,9 +3227,6 @@ class FlashMTPDraftEngine:
                 entry = endpoint.take_ready()
                 if entry is None:
                     break
-                if isinstance(entry, RingRecordV2):
-                    self._accept_ring_record(endpoint, entry)
-                    continue
                 task = decoder.decode(entry.payload)
                 self._accept_ring_task(endpoint, entry, task, DraftTaskKind)
         admit_started_ns = time.monotonic_ns()
@@ -3432,230 +3422,6 @@ class FlashMTPDraftEngine:
             draft_instance=self.instance_id,
             transfer_id=transfer_id,
             ring_seq=entry.seq,
-            reported=report,
-        )
-
-    def _accept_ring_record(self, endpoint, record) -> None:
-        """Admit one kernel-published verify wave (§7.1) as per-request tasks.
-
-        The record carries no candidate destinations; each reconstructed task
-        executes from the ring data and adopts its destination from the later
-        Coordinator confirmation copy.
-        """
-
-        from dt_protocol import DraftTask, DraftTaskKind, SourceRef
-
-        dropped_mask = getattr(record, "dropped_mask", 0)
-        if record.landing_index < 0:
-            if dropped_mask:
-                # Fully dropped wave: every request was released before the
-                # worker served the record; consumed without a pull, so
-                # there is nothing to admit.
-                return
-            raise ValueError("ring record has no landing placement")
-        ledger = getattr(self, "_rid_ledger", None)
-        if ledger is None:
-            raise RuntimeError("ring record rid ledger is unavailable")
-        from sglang.srt.speculative.dt_direct_ring import rid_hash
-
-        registration = self._ring_source_registration.get(endpoint.ring_id)
-        if registration is None:
-            raise RuntimeError("ring record arrived before source registration")
-        ipc_handle, allocation_length = registration
-        target_instance_id = self._ring_targets[endpoint.ring_id]
-        row_bytes = record.row_bytes
-        slot = self._landing_slot_base + record.landing_index
-        # The worker placed the whole wave as one landing entry; claim it once
-        # so try_free's placed/released match survives dropped requests.  The
-        # staging refcount below stays per request.
-        self._landing_taken[record.landing_index] += 1
-        created_ns = time.monotonic_ns()
-        # Token ids sit at compacted prefix positions in the record's token
-        # array; token_offset is the feature row offset (block-strided for
-        # in-place waves), not the token array position.
-        token_prefix = 0
-        for position, req in enumerate(record.requests):
-            if dropped_mask >> position & 1:
-                # Released before the worker served the record: consumed
-                # without a task (the ring never stalls behind it).
-                token_prefix += req.token_count
-                continue
-            if (
-                req.round_id < 1
-                or req.token_count <= 0
-                or req.seq_len < req.token_count
-                or req.token_offset + req.token_count > record.row_count
-            ):
-                raise ValueError("ring record request scalars are invalid")
-            # The native worker resolved the rid into the mailbox before
-            # sealing the record; cross-check it against the record's hash.
-            rid = req.rid
-            if not rid:
-                raise ValueError("ring record references an unknown request")
-            if len(self._rid_hash_cache) > 65536:
-                self._rid_hash_cache.clear()
-            cached_hash = self._rid_hash_cache.get(rid)
-            if cached_hash is None:
-                cached_hash = rid_hash(rid)
-                self._rid_hash_cache[rid] = cached_hash
-            if cached_hash != req.rid_hash:
-                raise ValueError("ring record references an unknown request")
-            transfer_id = (
-                f"{target_instance_id}:{rid}:{req.round_id}:{req.attempt}"
-            )
-            ids = record.token_ids[token_prefix : token_prefix + req.token_count]
-            token_prefix += req.token_count
-            source = SourceRef(
-                target_instance_id=target_instance_id,
-                # Provisional device id; the fence fields that matter (session,
-                # generation, handles, offsets) are real.
-                source_device_id=0,
-                source_slot_id=record.source_slot_id,
-                slot_generation=record.slot_generation,
-                transfer_id=transfer_id,
-                feature_schema_id=self.profile.feature_schema.schema_id,
-                nbytes=req.token_count * row_bytes,
-                byte_offset=req.token_offset * row_bytes,
-                transport="cuda-ipc",
-                source_session_id=endpoint.source_session_id,
-                pool_generation=endpoint.pool_generation,
-                allocation_length=allocation_length,
-                allocation_offset=record.source_byte_offset,
-                ipc_handle=ipc_handle,
-                dtype="bfloat16",
-                shape=(req.token_count, self._pivot_width),
-                producer_event_handle=record.producer_event_handle,
-            )
-            task = DraftTask(
-                transfer_id=transfer_id,
-                request_id=rid,
-                round_id=req.round_id,
-                attempt=req.attempt,
-                target_instance_id=target_instance_id,
-                draft_profile_id=self.profile.profile_id,
-                k=record.block_size - 1,
-                next_token_id=req.bonus_token,
-                source=source,
-                created_ns=created_ns,
-                deadline_ns=created_ns + _RING_RECORD_TIMEOUT_NS,
-                kind=DraftTaskKind.RECONCILE,
-                draft_kv_handle=f"{target_instance_id}:{rid}:{req.attempt}",
-                committed_token_ids=ids,
-                feature_token_ids=ids,
-                committed_kv_len=req.seq_len,
-                feature_token_offset=req.seq_len - req.token_count,
-                feature_token_count=req.token_count,
-                requires_proposal=True,
-                direct_ring_seq=record.seq,
-                candidate_destination=None,
-            )
-            if transfer_id in self._pending_ids:
-                raise ValueError("direct ring task is already known")
-            self._validate_task(task)
-            abandoned = transfer_id in self._ring_abandoned
-            if abandoned or transfer_id in self._cancelled_ids:
-                self._drop_ring_record_task(record, task, report=not abandoned)
-                continue
-            if self._ring_publish_at_launch:
-                # Scan the destination region while this record's ring
-                # generation is still observable.  The Target's cleanup
-                # normally trails the record by about one scheduler
-                # iteration, but when it already ran (a slow consumer), a
-                # tombstoned row — one that ended in its wave, with no
-                # Coordinator task — is retired here, before candidate
-                # compute creates the wave's held push; by then the ring may
-                # have wrapped and the tombstone would be unrecoverable.
-                # A live triple is latched onto the task: it is the same
-                # destination the publish path would resolve later, observed
-                # at the only moment its generation is provably current.
-                resolved = endpoint.destination(record.seq, position)
-                if resolved is not None:
-                    if (resolved[0], resolved[1], resolved[2]) == (0, 0, 0):
-                        self._drop_ring_record_task(record, task, report=True)
-                        continue
-                    destination = self._ring_destination_ref(task, resolved)
-                    if destination is not None:
-                        from msgspec.structs import replace
-
-                        task = replace(task, candidate_destination=destination)
-            received_ns = time.monotonic_ns()
-            self._direct_tasks_by_transfer[transfer_id] = task
-            if self._ring_confirmation:
-                self._unconfirmed_direct[transfer_id] = task.deadline_ns
-                self._seen_transfers.add(transfer_id)
-                self._seen_transfer_order.append(transfer_id)
-                if len(self._seen_transfer_order) > 65536:
-                    self._seen_transfers.discard(
-                        self._seen_transfer_order.popleft()
-                    )
-            self._pending_ids.add(transfer_id)
-            self._ring_pending_ids.add(transfer_id)
-            self._received_ns_by_transfer[transfer_id] = received_ns
-            self._ring_record_positions[transfer_id] = (endpoint, position)
-            first = record.landing_offset // row_bytes + req.token_offset
-            rows = (first, first + req.token_count)
-            refcounts = self._feature_staging_refcounts
-            refcounts[slot] = refcounts.get(slot, 0) + 1
-            # The worker's INPUT_READY write followed the copy on its stream.
-            self._publish_ring_source_done(task)
-            self._ring_admission.append((task, slot, rows))
-            profile_emit(
-                "draft_ring_take",
-                draft_instance=self.instance_id,
-                transfer_id=transfer_id,
-                request_id=task.request_id,
-                round_id=task.round_id,
-                ring_id=endpoint.ring_id,
-                ring_seq=record.seq,
-                has_pull=True,
-                taken_ns=received_ns,
-            )
-            waiting = self._ring_waiting.pop(transfer_id, None)
-            if waiting is not None:
-                self._confirm_direct_task(waiting)
-
-    def _drop_ring_record_task(self, record, task, *, report: bool) -> None:
-        """Consume one record-reconstructed task that must not run.
-
-        Mirrors ``_drop_ring_task`` for the §7.1 record path.  The wave's
-        landing entry was claimed once per record, so no landing accounting
-        happens here; the worker already read the source, so the Target still
-        gets its authenticated completion (and a cancelled tombstone when the
-        waiting Coordinator copy supplies a destination).
-        """
-
-        transfer_id = task.transfer_id
-        self._ring_abandoned.discard(transfer_id)
-        self._ring_record_positions.pop(transfer_id, None)
-        waiting = self._ring_waiting.pop(transfer_id, None)
-        if waiting is not None:
-            self._received_tasks += 1  # its Coordinator copy retires here
-        self._publish_ring_source_done(waiting or task)
-        tombstone = waiting if waiting is not None else task
-        transport = self._candidate_push_transport
-        if transport is not None and tombstone.candidate_destination is not None:
-            push = transport.publish_cancelled([tombstone])
-            self._pending_candidate_pushes.append(
-                PendingCandidatePush(
-                    push=push,
-                    tasks=[tombstone],
-                    result_slot=None,
-                    candidates=None,
-                    cancelled=True,
-                    coordinator_result=report and self._ring_confirmation,
-                )
-            )
-        self._cancelled_ids.discard(transfer_id)
-        self._received_ns_by_transfer.pop(transfer_id, None)
-        if waiting is None and self._ring_confirmation:
-            # A later Coordinator copy is answered by this drop.
-            self._remember_ring_retired(transfer_id, failed=False)
-        self._drain_deferred_persistent_release(task.draft_kv_handle)
-        profile_emit(
-            "draft_ring_drop",
-            draft_instance=self.instance_id,
-            transfer_id=transfer_id,
-            ring_seq=record.seq,
             reported=report,
         )
 

@@ -5,7 +5,7 @@ entries (design §6.2).  It computes the completion-record transfer hash
 natively, so a change to the transfer-id format, to the hash, or to the
 record/request-table layout on either side must break here: the hash is
 checked against ``dt_candidate_p2p.transfer_id_hash`` over the Python
-transfer id (``dt_draft_engine._accept_ring_record``).  The test runs the
+transfer id (``dt_draft_engine._ready_row_identity``).  The test runs the
 worker's own resolution and parse through ``dt_ring_parse_v2_record`` (no
 CUDA).
 """

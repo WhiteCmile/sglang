@@ -39,7 +39,7 @@
 // seq to the Target through `credit` (dt_ring_ibgda.cu ib_credit), which
 // frees the record slot, the quota range and the Target's source rows.
 //
-// Native ingress (Draft redesign D6, design §6, DT_DRAFT_INGRESS=native):
+// Native ingress (Draft redesign D6, design §6):
 // after serving an entry the worker also publishes per-row READY entries
 // (fixed 128-byte ReadyEntry) on an SPSC queue to the scheduler.  v2 records
 // are parsed here; v1 entries (cross host, same-host non-v2 waves) become one
@@ -676,7 +676,8 @@ bool read_dest(const uint8_t* dest, uint64_t seq_at, uint64_t seq, uint32_t posi
 // ROW per live request, with its token ids appended to `tokens` (token_at
 // relative to it); one DROPPED per released request whose destination is
 // known and live.  `base` carries the ring, record and placement fields.
-// Applies the field checks of the Python take (_accept_ring_record).
+// Applies the field checks of the record take (the Python mirror,
+// _accept_ring_record, was deleted once native ingress became unconditional).
 // Returns the entry count, or -4 for a malformed request.
 int parse_v2_rows(const RecordV2Header& h, const uint8_t* mb, uint64_t dropped,
                   const uint32_t* handles, const uint32_t* gens, const char* target_id,
