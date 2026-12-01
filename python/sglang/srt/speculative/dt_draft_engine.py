@@ -186,8 +186,6 @@ def _select_candidate_rows(rows: torch.Tensor, indices: list[int]) -> torch.Tens
     return rows.index_select(0, index)
 # Queue candidate pushes behind the proposal at launch and let the Target
 # observe READY from GPU-written host records (dt_candidate_p2p).
-GPU_READY_RECORD = os.environ.get("DT_GPU_READY_RECORD", "1") == "1"
-PUSH_COMPLETION_RECORD = os.environ.get("DT_PUSH_COMPLETION_RECORD", "1") == "1"
 DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # Draft redesign D11 (issue #280): the redesign switches below and D3/D4's
 # DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
@@ -1326,9 +1324,9 @@ class FlashMTPDraftEngine:
         # tombstone for the Target-owned generation.
         self._direct_tasks_by_transfer: dict[str, object] = {}
         # Transfers whose candidate push was queued at launch, behind the
-        # proposal on the push stream (DT_GPU_READY_RECORD or
-        # DT_PUSH_COMPLETION_RECORD).  Their completion handler must not push,
-        # expire, or tombstone them again.
+        # proposal on the push stream (dt_candidate_p2p READY/completion
+        # records).  Their completion handler must not push, expire, or
+        # tombstone them again.
         self._early_pushed_ids: set[str] = set()
         # Same-host Target -> Draft descriptor rings (DT_DIRECT_RING); created
         # on the first candidate arena registration.
@@ -2918,8 +2916,6 @@ class FlashMTPDraftEngine:
         Coordinator result, notice, KV and staging retirement.
         """
 
-        if not GPU_READY_RECORD and not PUSH_COMPLETION_RECORD:
-            return
         if candidates is None:
             return
         transport = getattr(self, "_candidate_push_transport", None)

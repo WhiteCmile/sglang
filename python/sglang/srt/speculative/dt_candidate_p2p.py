@@ -7,16 +7,16 @@ and publishes the slot generation last. After the Draft transport reports its
 stream completion, the Target enqueues one tiny metadata D2H and observes a
 CUDA event without blocking the scheduler thread.
 
-With DT_GPU_READY_RECORD=1 the Target also shares a same-host /dev/shm file
-of per-slot READY records.  The Draft queues the candidate copy, metadata words
+The Target also shares a same-host /dev/shm file of per-slot READY records.
+The Draft queues the candidate copy, metadata words
 and then the record (generation last) on its push stream, so the Target CPU
 observes READY from host memory without waiting for a Draft-side completion
 poll or the direct notice.  The notice stays as the retirement/fallback path.
 
-With DT_PUSH_COMPLETION_RECORD=1 the Draft also queues a per-slot
-completion record into a second shared file for every local row of the
-wave — payload words first, the reservation's authorization nonce (the seq
-word) published last, all with cuStreamWriteValue32 memops on the push
+The Draft also queues a per-slot completion record into a second shared
+file for every local row of the wave — payload words first, the
+reservation's authorization nonce (the seq word) published last, all with
+cuStreamWriteValue32 memops on the push
 stream.  For a negotiated Target the record carries a superset of the
 READY record words, so the legacy READY record writes and the ZMQ
 completion notice are both skipped: the Target observes READY only by
@@ -26,8 +26,8 @@ validation (nonce, generation, transfer hash, producer tag) and marks each
 match READY in a per-slot native table the moment the record lands, so the
 scheduler thread's poll() only snapshots the table and applies the slot
 state machine; batch selection, freeze, and launch stay on the scheduler
-loop (issue #225).  No custom CUDA library
-is built on either setting: the publication is stream memops end to end
+loop (issue #225).  No custom CUDA library is built: the publication is
+stream memops end to end
 (issue #208 round 3: the batched publication kernel this replaces cost
 ~6% TPOT p90 on 3T2D in the CI A/B and in the interleaved reproduction,
 so the kernel path was retired again).
@@ -99,13 +99,11 @@ COMPLETION_PENDING_ACK_LIMIT = 4096
 RETIRED_TRANSFER_LIMIT = 65536
 RING_DEBUG = os.environ.get("DT_RING_DEBUG", "0") == "1"
 METADATA_READBACK = os.environ.get("DT_CANDIDATE_METADATA_READBACK", "0") == "1"
-GPU_READY_RECORD = os.environ.get("DT_GPU_READY_RECORD", "1") == "1"
 # One 32-byte host READY record per slot: the metadata words plus the
 # producer tag.  The generation word is written last.
 READY_RECORD_WORDS = 8
 READY_RECORD_BYTES = READY_RECORD_WORDS * 4
 PRODUCER_TAG_WORD = 5
-PUSH_COMPLETION_RECORD = os.environ.get("DT_PUSH_COMPLETION_RECORD", "1") == "1"
 # Issue #244: issue each push's stream work (copies, publish words, the
 # cross-host post, the completion record) from a native worker thread
 # instead of the Draft scheduler thread.  On by default (owner Q17);
@@ -892,71 +890,68 @@ class TargetCandidateArena:
         self.completion_record_path = ""
         self._observer: _RecordObserver | None = None
         self._observer_dropped_seen = 0
-        if GPU_READY_RECORD or PUSH_COMPLETION_RECORD:
-            # Generation/tag a slot's record must carry to become READY; 0 means
-            # the slot is not waiting for a record (unassigned, done, cancelled).
-            self._record_generation = np.zeros(self.slot_count, dtype=np.uint32)
-            self._record_tag = np.zeros(self.slot_count, dtype=np.uint32)
-        if GPU_READY_RECORD:
-            self._ready_records = _ReadyRecordFile(
-                f"/dev/shm/dt-ready-{self.transport_session}",
-                slot_count=self.slot_count,
-                create=True,
+        # Generation/tag a slot's record must carry to become READY; 0 means
+        # the slot is not waiting for a record (unassigned, done, cancelled).
+        self._record_generation = np.zeros(self.slot_count, dtype=np.uint32)
+        self._record_tag = np.zeros(self.slot_count, dtype=np.uint32)
+        self._ready_records = _ReadyRecordFile(
+            f"/dev/shm/dt-ready-{self.transport_session}",
+            slot_count=self.slot_count,
+            create=True,
+        )
+        self.ready_record_path = self._ready_records.path
+        self._completion_records = _ReadyRecordFile(
+            f"/dev/shm/dt-completion-{self.transport_session}",
+            record_bytes=COMPLETION_RECORD_BYTES,
+            slot_count=self.slot_count,
+            create=True,
+        )
+        self.completion_record_path = self._completion_records.path
+        try:
+            # The Draft kernel writes through its own registration of the
+            # same pages; pin this mapping for the symmetric lifecycle.
+            self._runtime.host_register(
+                self._completion_records.host_address,
+                self._completion_records.nbytes,
             )
-            self.ready_record_path = self._ready_records.path
-        if PUSH_COMPLETION_RECORD:
-            self._completion_records = _ReadyRecordFile(
-                f"/dev/shm/dt-completion-{self.transport_session}",
-                record_bytes=COMPLETION_RECORD_BYTES,
-                slot_count=self.slot_count,
-                create=True,
-            )
-            self.completion_record_path = self._completion_records.path
-            try:
-                # The Draft kernel writes through its own registration of the
-                # same pages; pin this mapping for the symmetric lifecycle.
-                self._runtime.host_register(
-                    self._completion_records.host_address,
-                    self._completion_records.nbytes,
-                )
-            except Exception:
-                self._completion_words = None
-                self.completion_record_path = ""
-                self._completion_records.close(unlink=True)
-                self._completion_records = None
-                raise
-            self._completion_words = self._completion_records.words.view(
-                np.uint64
-            ).reshape(
-                self._completion_records.slot_capacity, COMPLETION_RECORD_WORDS
-            )
-            # Reservation nonce a slot's completion record must carry; 0 means
-            # the slot is not waiting for a record (unassigned, done,
-            # cancelled).
-            self._record_seq_expected = np.zeros(self.slot_count, dtype=np.uint64)
-            # Transfer id hash a slot's completion record must carry; armed
-            # when the reservation binds its transfer and cleared at free,
-            # like the other per-slot expectations.
-            self._record_hash_expected = np.zeros(self.slot_count, dtype=np.uint64)
-            # The native observer validates each record against these
-            # expectations and publishes validated matches into its READY
-            # table, so the scheduler thread snapshots the table in poll()
-            # instead of draining arrivals and validating them itself.  It is
-            # destroyed in close() before the mappings and arrays go away.
-            self._observer = _RecordObserver(
-                slot_count=self.slot_count,
-                completion_words=self._completion_words,
-                ready_words=(
-                    self._ready_records.words
-                    if self._ready_records is not None
-                    else None
-                ),
-                record_seq_expected=self._record_seq_expected,
-                record_generation=self._record_generation,
-                record_hash_expected=self._record_hash_expected,
-                record_tag=self._record_tag,
-                row_width=self.row_width,
-            )
+        except Exception:
+            self._completion_words = None
+            self.completion_record_path = ""
+            self._completion_records.close(unlink=True)
+            self._completion_records = None
+            raise
+        self._completion_words = self._completion_records.words.view(
+            np.uint64
+        ).reshape(
+            self._completion_records.slot_capacity, COMPLETION_RECORD_WORDS
+        )
+        # Reservation nonce a slot's completion record must carry; 0 means
+        # the slot is not waiting for a record (unassigned, done,
+        # cancelled).
+        self._record_seq_expected = np.zeros(self.slot_count, dtype=np.uint64)
+        # Transfer id hash a slot's completion record must carry; armed
+        # when the reservation binds its transfer and cleared at free,
+        # like the other per-slot expectations.
+        self._record_hash_expected = np.zeros(self.slot_count, dtype=np.uint64)
+        # The native observer validates each record against these
+        # expectations and publishes validated matches into its READY
+        # table, so the scheduler thread snapshots the table in poll()
+        # instead of draining arrivals and validating them itself.  It is
+        # destroyed in close() before the mappings and arrays go away.
+        self._observer = _RecordObserver(
+            slot_count=self.slot_count,
+            completion_words=self._completion_words,
+            ready_words=(
+                self._ready_records.words
+                if self._ready_records is not None
+                else None
+            ),
+            record_seq_expected=self._record_seq_expected,
+            record_generation=self._record_generation,
+            record_hash_expected=self._record_hash_expected,
+            record_tag=self._record_tag,
+            row_width=self.row_width,
+        )
 
     @property
     def free_slot_count(self) -> int:
@@ -1206,7 +1201,7 @@ class TargetCandidateArena:
                 getattr(self, "_record_generation", None) is not None
                 and (
                     (slot.state is CandidateSlotState.ARMED and not slot.cancel_pending)
-                    or (PUSH_COMPLETION_RECORD and assignable_cancel)
+                    or assignable_cancel
                 )
                 and not slot.completion_draft_instance_id
             ):
@@ -2801,8 +2796,7 @@ class DraftCandidatePushTransport:
             raise CandidateTransportError("candidate arena registration changed")
         self._registered[key] = mapped
         if (
-            GPU_READY_RECORD
-            and getattr(registration, "ready_record_path", "")
+            getattr(registration, "ready_record_path", "")
             and key not in getattr(self, "_ready_records", {})
         ):
             try:
@@ -2824,8 +2818,7 @@ class DraftCandidatePushTransport:
                     raise
                 self._ready_records[key] = (records, device_base)
         if (
-            PUSH_COMPLETION_RECORD
-            and getattr(registration, "completion_record_path", "")
+            getattr(registration, "completion_record_path", "")
             and key not in getattr(self, "_completion_records", {})
         ):
             try:
