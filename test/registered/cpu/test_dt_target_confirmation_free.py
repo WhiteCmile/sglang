@@ -187,7 +187,6 @@ def _cleanup_controller():
     c.is_persistent = True
     c.candidate_transport = "cuda-ipc"
     c._direct_ring = True
-    c._ring_publish_at_launch = True
     c._target_dest_at_launch = False
     c._ring_confirmation = False  # the confirmation-free Target under test
     c._held_ring_copies = {}

@@ -1385,18 +1385,9 @@ class FlashMTPDraftEngine:
         self._held_ring_pushes: list = []
         # §7.1 kernel-published records carry request-id hashes only; this
         # ledger maps them back.  Populated at bootstrap admission.
-        from sglang.srt.speculative.dt_direct_ring import (
-            RING_PUBLISH_AT_LAUNCH,
-            NativeRidLedger,
-        )
+        from sglang.srt.speculative.dt_direct_ring import NativeRidLedger
 
         self._rid_ledger = NativeRidLedger()
-        # Ring tombstones (zero destination triples for rows that ended in
-        # their wave) exist only in launch-published records: park staging
-        # runs after result processing and never publishes finished rows.
-        # Gate the held-push tombstone scan on the flag so the default Draft
-        # loop does no per-held-request shared-memory scanning.
-        self._ring_publish_at_launch = RING_PUBLISH_AT_LAUNCH
         # Kernel-published record transfer -> (endpoint, request-table
         # position), for arena destination resolution from the ring region.
         self._ring_record_positions: dict = {}
@@ -2714,7 +2705,7 @@ class FlashMTPDraftEngine:
                 self._loop_stage(
                     "resolve_held_pushes", self._resolve_held_ring_destinations
                 )
-            elif self._held_ring_pushes and self._ring_publish_at_launch:
+            elif self._held_ring_pushes:
                 self._loop_stage(
                     "retire_tombstoned", self._retire_tombstoned_ring_pushes
                 )
@@ -5377,9 +5368,9 @@ class FlashMTPDraftEngine:
                 and self._ring_record_task_matches(direct, task)
             ):
                 raise ValueError("Coordinator task differs from its direct dispatch")
-            # A §7.1 ring-record task lacks its scheduling metadata, and with
-            # DT_RING_PUBLISH_AT_LAUNCH=1 its destination was already latched
-            # at ring take; adopt the Coordinator copy for both.
+            # A §7.1 ring-record task lacks its scheduling metadata, and its
+            # destination was already latched at ring take; adopt the
+            # Coordinator copy for both.
             self._direct_tasks_by_transfer[task.transfer_id] = task
         self._unconfirmed_direct.pop(task.transfer_id, None)
         self._ring_record_positions.pop(task.transfer_id, None)

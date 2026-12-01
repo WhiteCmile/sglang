@@ -89,29 +89,22 @@ STATE_CLOSED = 4
 # entry is a v2 record when the u32 at byte offset 12 is V2_VERSION (old
 # entries keep the high half of the source offset there, always 0 because
 # source allocations are smaller than 4 GiB — enforced by RingGpuPublisher).
-# Q15b (DT_RING_PUBLISH_AT_LAUNCH=1, default on since issue #343): eligible
-# deferred verify waves enqueue the publish kernel on the verify stream at
-# launch, right behind the verify forward, instead of from host park one
-# result boundary later.  The staging slots rotate: the host stages wave k+1
-# while the GPU may still hold wave k-1's kernel queued behind its forward,
-# so a single staging buffer could be overwritten before the queued kernel
-# reads it.  Slot 0 remains the single-record park path's staging; a
-# multi-record wave (one record per owner Draft group and geometry chunk, at
-# park or at launch) rotates the remaining slots so its later records never
-# overwrite an earlier record's staging before that kernel has run.  =0
-# still selects the park path.
-RING_PUBLISH_AT_LAUNCH = os.environ.get("DT_RING_PUBLISH_AT_LAUNCH", "1") == "1"
+# Q15b (issue #312, on by default since issue #343): eligible deferred verify
+# waves enqueue the publish kernel on the verify stream at launch, right
+# behind the verify forward, instead of from host park one result boundary
+# later.  The staging slots rotate: the host stages wave k+1 while the GPU may
+# still hold wave k-1's kernel queued behind its forward, so a single staging
+# buffer could be overwritten before the queued kernel reads it.  Slot 0
+# remains the single-record park path's staging; a multi-record wave (one
+# record per owner Draft group and geometry chunk, at park or at launch)
+# rotates the remaining slots so its later records never overwrite an earlier
+# record's staging before that kernel has run.
 # Target redesign P2 (DT_TARGET_DEST_AT_LAUNCH=1, issue #321): an at-launch
 # published wave also reserves and authorizes every row's candidate
 # destination at launch and CPU-writes the ring's destination region before
 # the publish kernel is enqueued, so the record's seq never becomes visible
-# without its destinations (Draft T1).  Meaningless without the at-launch
-# publish itself, so the combination is refused outright.
+# without its destinations (Draft T1).
 TARGET_DEST_AT_LAUNCH = os.environ.get("DT_TARGET_DEST_AT_LAUNCH", "0") == "1"
-if TARGET_DEST_AT_LAUNCH and not RING_PUBLISH_AT_LAUNCH:
-    raise RuntimeError(
-        "DT_TARGET_DEST_AT_LAUNCH=1 requires DT_RING_PUBLISH_AT_LAUNCH=1"
-    )
 # Target redesign P3 (DT_TARGET_POLL_SPLIT=1, default on since issue #343):
 # the per-loop poll splits into ready_sync (completion snapshot, arena poll,
 # mark-ready, READY snapshot; no Coordinator I/O or cleanup before the

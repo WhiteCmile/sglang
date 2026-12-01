@@ -817,18 +817,15 @@ class DTTargetController:
         self._ring_confirmation = ring_confirmation_enabled()
         self._held_ring_copies: dict[str, DraftTask] = {}
         self._held_ring_copy_requests: dict[str, str] = {}
-        # Q15b (DT_RING_PUBLISH_AT_LAUNCH=1): eligible deferred verify waves
-        # enqueue the publish kernel on the verify stream at launch, right
-        # behind the verify forward, instead of from host park.  The park
-        # path stays as the fallback whenever launch staging is ineligible.
-        # The env default is parsed once in dt_direct_ring (SSOT).
+        # Q15b: eligible deferred verify waves enqueue the publish kernel on
+        # the verify stream at launch, right behind the verify forward,
+        # instead of from host park.  The park path stays as the fallback
+        # whenever launch staging is ineligible.
         from sglang.srt.speculative.dt_direct_ring import (
-            RING_PUBLISH_AT_LAUNCH,
             TARGET_DEST_AT_LAUNCH,
             TARGET_POLL_SPLIT,
         )
 
-        self._ring_publish_at_launch = RING_PUBLISH_AT_LAUNCH
         # P2 (DT_TARGET_DEST_AT_LAUNCH): launch-published waves reserve and
         # authorize their candidate destinations at launch and the cleanup
         # shrinks to source accounting and read-proof registration.
@@ -1203,11 +1200,10 @@ class DTTargetController:
                     if self._profile_active:
                         self._driver_record("cuda_event_record", driver_t0)
                     batch_result.dt_deferred_feature_copy_done = done
-                    if getattr(self, "_ring_publish_at_launch", False):
-                        # Q15b: enqueue the wave's ring publish kernel on the
-                        # verify stream, right behind its forward.  On any
-                        # ineligibility the wave falls back to the park path.
-                        self._stage_dflash_ring_publish_at_launch(batch, batch_result)
+                    # Q15b: enqueue the wave's ring publish kernel on the
+                    # verify stream, right behind its forward.  On any
+                    # ineligibility the wave falls back to the park path.
+                    self._stage_dflash_ring_publish_at_launch(batch, batch_result)
                 return
             self._stage_dflash_feature_copy(batch, batch_result)
             return
