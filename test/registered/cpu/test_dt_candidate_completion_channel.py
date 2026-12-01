@@ -78,7 +78,6 @@ class FakeSocket:
 
 def make_arena(socket=None):
     arena = object.__new__(TargetCandidateArena)
-    arena._ring_debug = None
     arena._pending_acks = deque()
     arena._pending_ack_keys = set()
     arena._completion_socket = socket if socket is not None else FakeSocket()
@@ -141,6 +140,10 @@ class TestPollBoundedDrain:
         arena = make_arena(socket)
         drained = arena.poll_completion_notices(max_messages=1000, max_ns=1)
         assert drained == 0  # all malformed; nothing accepted
+        # The wall-clock cap ends the drain with the peer's backlog still
+        # queued; only the cap can leave messages behind here, since
+        # max_messages covers the whole queue.
+        assert socket.recv_queue and len(socket.recv_queue) < len(garbage)
 
 
 ROW_WIDTH = 8
@@ -226,40 +229,15 @@ def write_completion_record(
         words[COMPLETION_SEQ_WORD] = nonce
 
 
-class FakeRuntime:
-    """CudaIpcRuntime stand-in capturing the stream-memop write sequence."""
-
-    def __init__(self):
-        self.registered = []
-        self.unregistered = []
-        self.writes = []
-
-    def host_register(self, address, length):
-        self.registered.append((address, length))
-        return address
-
-    def host_unregister(self, address):
-        self.unregistered.append(address)
-
-    def _stream_write_value32(self, stream, address, value, flags):
-        self.writes.append((int(address.value), int(value.value)))
-        return 0
-
-    def _check_driver(self, rc, what):
-        if rc:
-            raise CandidateTransportError(f"{what} failed with {rc}")
-
-
 def make_push_transport():
     transport = object.__new__(DraftCandidatePushTransport)
     transport.device_index = 0
     transport._producer_tag = producer_tag("draft")
-    transport._runtime = FakeRuntime()
     return transport
 
 
-class TestPublishMemopSequence:
-    """The memop word sequence is the publish edge the Target acquires on."""
+class TestPublishWordSequence:
+    """The publish word sequence is the publish edge the Target acquires on."""
 
     def test_completion_record_words_and_release_order(self):
         transport = make_push_transport()
@@ -268,12 +246,11 @@ class TestPublishMemopSequence:
             authorization_nonce=nonce, generation=2, row_width=ROW_WIDTH
         )
         task = SimpleNamespace(transfer_id="tid-1", next_token_id=77)
-        transport._publish_batch_memops(
-            [(task, destination, 8192, 4096, _RECORD_KIND_COMPLETION)],
-            SimpleNamespace(cuda_stream=0),
+        words = transport._publication_words(
+            [(task, destination, 8192, 4096, _RECORD_KIND_COMPLETION)]
         )
         record_hash = transfer_id_hash("tid-1")
-        assert transport._runtime.writes == [
+        assert list(zip(words[::2], words[1::2])) == [
             # Reservation metadata words, the generation word published last.
             (8192 + 4, 222),
             (8192 + 8, 3),
@@ -303,11 +280,10 @@ class TestPublishMemopSequence:
             authorization_nonce=nonce, generation=2, row_width=ROW_WIDTH
         )
         task = SimpleNamespace(transfer_id="tid-1", next_token_id=77)
-        transport._publish_batch_memops(
-            [(task, destination, 8192, 4096, _RECORD_KIND_READY)],
-            SimpleNamespace(cuda_stream=0),
+        words = transport._publication_words(
+            [(task, destination, 8192, 4096, _RECORD_KIND_READY)]
         )
-        assert transport._runtime.writes[5:] == [
+        assert list(zip(words[::2], words[1::2]))[5:] == [
             # READY record: the metadata words minus generation, then the
             # producer tag, with the generation word published last.
             (4096 + 4, 222),
@@ -324,11 +300,10 @@ class TestPublishMemopSequence:
             authorization_nonce=222, generation=2, row_width=ROW_WIDTH
         )
         task = SimpleNamespace(transfer_id="tid-1", next_token_id=77)
-        transport._publish_batch_memops(
-            [(task, destination, 8192, 0, 0)],
-            SimpleNamespace(cuda_stream=0),
+        words = transport._publication_words(
+            [(task, destination, 8192, 0, 0)]
         )
-        assert transport._runtime.writes == [
+        assert list(zip(words[::2], words[1::2])) == [
             (8192 + 4, 222),
             (8192 + 8, 0),
             (8192 + 12, ROW_WIDTH),

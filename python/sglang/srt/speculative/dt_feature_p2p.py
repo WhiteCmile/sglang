@@ -16,7 +16,6 @@ cover feature and KV transfers consistently.
 from __future__ import annotations
 
 import logging
-import os
 import queue
 import threading
 import time
@@ -1096,19 +1095,17 @@ class DraftFeaturePullTransport:
         # pull, so the scheduler loop can skip scanning pending batches
         # while no cross-host pull can have completed (issue #195).
         self._remote_completion_flag = threading.Event()
-        # Inline mode enqueues the copy on the calling scheduler thread and
-        # completes it by event query. No helper thread is on the hot path.
-        self._inline_submit = os.environ.get("DT_FEATURE_PULL_INLINE", "1") == "1"
+        # The pull is enqueued on the calling scheduler thread and completed
+        # by event query. No helper thread is on the hot path.
         self._inline_inflight: set[_InlinePullFuture] = set()
         self._inline_streams: list[torch.cuda.Stream] = []
         self._inline_last_done: list[torch.cuda.Event | None] = []
         self._inline_cursor = 0
-        if self._inline_submit:
-            for _ in range(min(max_workers, 8)):
-                stream = torch.cuda.Stream(device=self.device)
-                self._inline_streams.append(stream)
-                self._inline_last_done.append(None)
-                self._copy_streams.append(stream)
+        for _ in range(min(max_workers, 8)):
+            stream = torch.cuda.Stream(device=self.device)
+            self._inline_streams.append(stream)
+            self._inline_last_done.append(None)
+            self._copy_streams.append(stream)
 
     def submit(
         self,
@@ -1120,32 +1117,7 @@ class DraftFeaturePullTransport:
         if source.target_instance_id in getattr(self, "_remote_targets", {}):
             return self._submit_remote(source, destination)
         self._validate_submission(source, destination)
-        if getattr(self, "_inline_submit", False):
-            return self._submit_inline(source, destination)
-        admission = getattr(self, "_admission", None)
-        lock = self._lock if admission is None else admission
-        with lock:
-            if self._closed:
-                raise FeatureTransportError("feature pull transport is closed")
-            if self._fatal_error is not None:
-                raise FeatureTransportError(
-                    "feature pull transport is quarantined after an unquiesced GPU-copy failure"
-                ) from self._fatal_error
-            if admission is None:
-                return self._executor.submit(self._run_pull, source, destination)
-            if self._lifecycle_fence:
-                raise FeatureTransportError(
-                    "feature pull admission is fenced by peer lifecycle work"
-                )
-            self._admitted_pulls += 1
-            try:
-                return self._executor.submit(
-                    self._run_admitted, self._run_pull, source, destination
-                )
-            except Exception:
-                self._admitted_pulls -= 1
-                self._admission.notify_all()
-                raise
+        return self._submit_inline(source, destination)
 
     def submit_batch(
         self,
@@ -1772,28 +1744,6 @@ class DraftFeaturePullTransport:
             with self._lock:
                 self._copy_streams.append(stream)
         return stream
-
-    def _run_pull(
-        self,
-        source: FeatureSourceDescriptor,
-        destination: torch.Tensor,
-    ) -> FeaturePullMetrics:
-        batch = self._run_batch((source,), (destination,))
-        return FeaturePullMetrics(
-            submitted_ns=batch.submitted_ns,
-            gpu_completed_ns=batch.gpu_completed_ns,
-            mapping_ns=batch.mapping_ns,
-            driver_submit_ns=batch.driver_submit_ns,
-            gpu_copy_ns=batch.gpu_copy_ns,
-            feature_bytes=batch.feature_bytes,
-            cold_mapping_count=batch.cold_mapping_count,
-            worker_started_ns=batch.worker_started_ns,
-            mapping_done_ns=batch.mapping_done_ns,
-            driver_submit_started_ns=batch.driver_submit_started_ns,
-            driver_submit_done_ns=batch.driver_submit_done_ns,
-            cuda_pre_copy_ns=batch.cuda_pre_copy_ns,
-            gpu_start_observed_ns=batch.gpu_start_observed_ns,
-        )
 
     def _run_batch(
         self,
