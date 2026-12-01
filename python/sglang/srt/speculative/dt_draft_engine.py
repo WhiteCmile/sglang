@@ -12778,12 +12778,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", required=True)
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--nccl-port", type=int, default=29600)
-    # Mirrors dt_launcher.topology.DEFAULT_MAX_PENDING_TASKS (dt-runtime, issue
-    # #413) — the owner of this default. The launcher always passes
-    # --max-pending-tasks explicitly; this value only applies to a Draft
-    # started without it. Cross-repo import is impossible, so the number is
-    # duplicated by necessity; keep it in sync with that constant.
-    parser.add_argument("--max-pending-tasks", type=int, default=1024)
+    # Mirrors dt_launcher.topology.LAUNCH_DEFAULTS.max_pending_tasks
+    # (dt-runtime, issue #413) — the owner of this default. The launcher
+    # always passes --max-pending-tasks explicitly; this value only applies to
+    # a Draft started without it. Cross-repo import is impossible, so the
+    # number is duplicated by necessity; keep it in sync with that table.
+    parser.add_argument("--max-pending-tasks", type=int, default=4096)
     parser.add_argument("--max-batch-size", type=int, default=64)
     parser.add_argument("--disable-continuous-batching", action="store_true")
     parser.add_argument("--result-slot-count", type=int, default=16)
