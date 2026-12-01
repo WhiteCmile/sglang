@@ -7,17 +7,17 @@ and publishes the slot generation last. After the Draft transport reports its
 stream completion, the Target enqueues one tiny metadata D2H and observes a
 CUDA event without blocking the scheduler thread.
 
-The Target also shares a same-host /dev/shm file of per-slot READY records.
-The Draft queues the candidate copy, metadata words
-and then the record (generation last) on its push stream, so the Target CPU
+The Target also shares a same-host /dev/shm file of per-slot READY
+records.  The Draft queues the candidate copy, metadata words and then
+the record (generation last) on its push stream, so the Target CPU
 observes READY from host memory without waiting for a Draft-side completion
 poll or the direct notice.  The notice stays as the retirement/fallback path.
 
 The Draft also queues a per-slot completion record into a second shared
 file for every local row of the wave — payload words first, the
 reservation's authorization nonce (the seq word) published last, all with
-cuStreamWriteValue32 memops on the push
-stream.  For a negotiated Target the record carries a superset of the
+cuStreamWriteValue32 memops on the push stream.  For a negotiated Target
+ the record carries a superset of the
 READY record words, so the legacy READY record writes and the ZMQ
 completion notice are both skipped: the Target observes READY only by
 scanning the completion records from host memory.  The native record
@@ -98,7 +98,6 @@ COMPLETION_RETRY_EAGAIN_LIMIT = 16
 COMPLETION_PENDING_ACK_LIMIT = 4096
 RETIRED_TRANSFER_LIMIT = 65536
 RING_DEBUG = os.environ.get("DT_RING_DEBUG", "0") == "1"
-METADATA_READBACK = os.environ.get("DT_CANDIDATE_METADATA_READBACK", "0") == "1"
 # One 32-byte host READY record per slot: the metadata words plus the
 # producer tag.  The generation word is written last.
 READY_RECORD_WORDS = 8
@@ -1311,8 +1310,7 @@ class TargetCandidateArena:
             slot.notice_queued_ns = notice_queued_ns
             slot.notice_received_ns = notice_received_ns
             if (
-                not METADATA_READBACK
-                and valid_length == self.row_width
+                valid_length == self.row_width
                 and slot.state is CandidateSlotState.ARMED
                 and not slot.cancel_pending
             ):

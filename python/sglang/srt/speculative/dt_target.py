@@ -703,10 +703,7 @@ class DTTargetController:
         # Late batch freezing: while a launched batch still has more remaining
         # GPU time than it takes to form and submit the next one, hold the next
         # batch open so READY work and new requests arriving meanwhile join it.
-        self._late_freeze = bool(
-            self.continuous_batching
-            and os.environ.get("DT_TARGET_LATE_FREEZE", "1") == "1"
-        )
+        self._late_freeze = bool(self.continuous_batching)
         self._freeze_margin_ns = int(
             float(os.environ.get("DT_TARGET_FREEZE_MARGIN_MS", "0")) * 1_000_000
         )

@@ -84,8 +84,7 @@ STATE_REGISTERED = 2
 STATE_SERVING = 3
 STATE_CLOSED = 4
 
-# §7.1 GPU ring publish.  Kernel-written 4096-byte
-# records share the ring with the CPU-written msgpack entries above: an
+# §7.1 GPU ring publish: kernel-written 4096-byte records share the ring with the CPU-written msgpack entries above: an
 # entry is a v2 record when the u32 at byte offset 12 is V2_VERSION (old
 # entries keep the high half of the source offset there, always 0 because
 # source allocations are smaller than 4 GiB — enforced by RingGpuPublisher).
