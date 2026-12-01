@@ -8,7 +8,8 @@ apply it when the round parks -- dropping it starved the request until the
 client aborted -- and must not apply it once its slot was let go.
 
 These tests drive the real arena slot machine (legacy record scan, no
-native observer) through the Target's export-rank poll.
+native observer) through the Target's loop-head export-rank poll
+(ready_sync).
 
 Run only after the task's external release/gate; imports can load heavy modules.
 """
@@ -129,13 +130,13 @@ def test_completion_that_lands_before_park_is_applied_once_the_round_parks():
     controller, rounds = _controller(arena)
     _authorize_and_push(arena)
 
-    events, _ = controller._poll_export_rank()
+    events, _ = controller._ready_sync_export_rank()
     assert _ready(events) == []  # observed, but the round is not parked yet
     assert arena._slots[0].state is CandidateSlotState.READY
-    assert _ready(controller._poll_export_rank()[0]) == []  # poll() returns it once
+    assert _ready(controller._ready_sync_export_rank()[0]) == []  # poll() returns it once
 
     parked = _park(controller, rounds)
-    (payload,) = _ready(controller._poll_export_rank()[0])
+    (payload,) = _ready(controller._ready_sync_export_rank()[0])
     completion, bonus, seq_len = payload
     assert (completion.transfer_id, completion.root_token) == (_TRANSFER, _ROOT)
     assert (bonus, seq_len) == (parked.bonus_token, parked.seq_len)
@@ -146,9 +147,9 @@ def test_completion_whose_slot_is_let_go_before_park_is_never_applied():
     arena = _arena()
     controller, rounds = _controller(arena)
     _authorize_and_push(arena)
-    assert _ready(controller._poll_export_rank()[0]) == []
+    assert _ready(controller._ready_sync_export_rank()[0]) == []
 
     assert arena.cancel(_TRANSFER)  # e.g. the request ended first
     _park(controller, rounds)
-    assert _ready(controller._poll_export_rank()[0]) == []
+    assert _ready(controller._ready_sync_export_rank()[0]) == []
     assert controller._unparked_completions == {}

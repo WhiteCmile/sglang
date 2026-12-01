@@ -1221,44 +1221,6 @@ class DraftFeaturePullTransport:
         """Wait only in a worker/shutdown path, never a scheduler hot path."""
         return future.result()
 
-    def invalidate_peer(self, target_instance_id: str) -> None:
-        admission = getattr(self, "_admission", None)
-        if admission is None:
-            with self._lock:
-                if self._closed:
-                    raise FeatureTransportError("feature pull transport is closed")
-                if self._fatal_error is not None:
-                    raise FeatureTransportError(
-                        "cannot invalidate a peer while feature pulls are quarantined"
-                    ) from self._fatal_error
-                invalidated = self._executor.submit(
-                    self._invalidate_peer_if_healthy, target_instance_id
-                )
-            invalidated.result()
-            return
-        with admission:
-            if self._closed:
-                raise FeatureTransportError("feature pull transport is closed")
-            if self._fatal_error is not None:
-                raise FeatureTransportError(
-                    "cannot invalidate a peer while feature pulls are quarantined"
-                ) from self._fatal_error
-            self._lifecycle_fence = True
-            try:
-                self._wait_admitted_drained_locked()
-                self._mapping_cache.invalidate(target_instance_id)
-            finally:
-                self._lifecycle_fence = False
-                admission.notify_all()
-
-    def _invalidate_peer_if_healthy(self, target_instance_id: str) -> None:
-        with self._lock:
-            if self._fatal_error is not None:
-                raise FeatureTransportError(
-                    "peer invalidation was fenced by feature-pull quarantine"
-                ) from self._fatal_error
-        self._mapping_cache.invalidate(target_instance_id)
-
     def quarantine(self) -> None:
         """Permanently fence admission without touching CUDA-owned resources.
 

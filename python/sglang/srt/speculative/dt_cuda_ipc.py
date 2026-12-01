@@ -18,8 +18,6 @@ from threading import Lock
 CUDA_IPC_HANDLE_BYTES = 64
 CUDA_IPC_LAZY_ENABLE_PEER_ACCESS = 1
 CUDA_MEMCPY_DEFAULT = 4
-CU_STREAM_WAIT_VALUE_EQ = 0x1
-CU_STREAM_WAIT_VALUE_FLUSH = 1 << 30
 CU_MEMHOSTREGISTER_PORTABLE = 0x01
 CU_MEMHOSTREGISTER_DEVICEMAP = 0x02
 
@@ -92,24 +90,11 @@ class CudaIpcRuntime:
 
         # Stream memory operations are Driver APIs. PyTorch's cudaStream_t is
         # ABI-compatible with CUstream in the same CUDA context.
-        self._stream_wait_value32 = getattr(
-            self._driver,
-            "cuStreamWaitValue32_v2",
-            getattr(self._driver, "cuStreamWaitValue32", None),
-        )
         self._stream_write_value32 = getattr(
             self._driver,
             "cuStreamWriteValue32_v2",
             getattr(self._driver, "cuStreamWriteValue32", None),
         )
-        if self._stream_wait_value32 is not None:
-            self._stream_wait_value32.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_uint64,
-                ctypes.c_uint32,
-                ctypes.c_uint,
-            ]
-            self._stream_wait_value32.restype = ctypes.c_int
         if self._stream_write_value32 is not None:
             self._stream_write_value32.argtypes = [
                 ctypes.c_void_p,
@@ -251,32 +236,6 @@ class CudaIpcRuntime:
         synchronize.argtypes = [ctypes.c_void_p]
         synchronize.restype = ctypes.c_int
         return int(synchronize(ctypes.c_void_p(stream)))
-
-    def stream_synchronize(self, stream: int) -> None:
-        """Block until one CUDA stream drains."""
-
-        self._check_runtime(
-            self._stream_synchronize(stream), "cudaStreamSynchronize"
-        )
-
-    def stream_wait_value32(self, *, address: int, value: int, stream: int) -> None:
-        """Queue an acquire-style equality wait without blocking the CPU."""
-
-        if self._stream_wait_value32 is None:
-            raise CudaIpcError("cuStreamWaitValue32 is unavailable")
-        if address <= 0 or stream == 0 or not 0 <= value <= 0xFFFFFFFF:
-            raise ValueError("stream wait requires a valid address, stream, and uint32")
-        self._check_driver(
-            self._stream_wait_value32(
-                ctypes.c_void_p(stream),
-                ctypes.c_uint64(address),
-                ctypes.c_uint32(value),
-                ctypes.c_uint(
-                    CU_STREAM_WAIT_VALUE_EQ | CU_STREAM_WAIT_VALUE_FLUSH
-                ),
-            ),
-            "cuStreamWaitValue32",
-        )
 
     def stream_write_value32(self, *, address: int, value: int, stream: int) -> None:
         """Queue one device-memory publication word on an existing CUDA stream."""

@@ -457,7 +457,6 @@ class DTTargetController:
     _last_poll_receive_ns = 0
     _last_ready_snapshot_ns = 0
     _last_control_phase_ns = 0
-    _target_poll_split = False
     _driver_stats_dump_ns = 0
     _capacity_gauge_emit_ns = 0
     _target_stats_emit_ns = 0
@@ -820,16 +819,12 @@ class DTTargetController:
         # whenever launch staging is ineligible.
         from sglang.srt.speculative.dt_direct_ring import (
             TARGET_DEST_AT_LAUNCH,
-            TARGET_POLL_SPLIT,
         )
 
         # P2 (DT_TARGET_DEST_AT_LAUNCH): launch-published waves reserve and
         # authorize their candidate destinations at launch and the cleanup
         # shrinks to source accounting and read-proof registration.
         self._target_dest_at_launch = TARGET_DEST_AT_LAUNCH
-        # P3 (DT_TARGET_POLL_SPLIT): ready_sync at the loop head, the
-        # Coordinator/cleanup control phase after launch (TP0 only).
-        self._target_poll_split = TARGET_POLL_SPLIT
         # TP-relevant events the control phase produced; the next ready_sync
         # packet carries them ahead of its own, preserving the poll's order.
         self._control_pending_events: list[tuple[str, str, object]] = []
@@ -3501,11 +3496,10 @@ class DTTargetController:
         return {"ok": True}, self._ibgda_uid
 
     def ready_sync(self, *, overlap_result=None) -> None:
-        """The loop-head half of the poll (P3, issue #328): with
-        DT_TARGET_POLL_SPLIT=1 the export rank only snapshots completions and
-        marks READY before the TP exchange; Coordinator I/O and cleanup wait
-        for the post-launch control_phase().  With the flag off this is the
-        whole poll, exactly as before."""
+        """The loop-head half of the poll (P3, issue #328): the export rank
+        only snapshots completions and marks READY before the TP exchange;
+        Coordinator I/O and cleanup wait for the post-launch
+        control_phase()."""
         poll_entered_ns = time.monotonic_ns()
         if self._profile_verify_observation:
             self._poll_target_gpu_observations()
@@ -3517,14 +3511,11 @@ class DTTargetController:
         packet = None
         if self.is_export_rank:
             receive_start_ns = time.monotonic_ns()
-            if self._target_poll_split:
-                ready_events, receive_parts = self._ready_sync_export_rank()
-                # The previous control phase's events ride this packet ahead
-                # of the fresh READY events: the same relative order the
-                # unsplit poll applies them in (Coordinator before arena).
-                events = self._drain_control_pending_events() + ready_events
-            else:
-                events, receive_parts = self._poll_export_rank()
+            ready_events, receive_parts = self._ready_sync_export_rank()
+            # The previous control phase's events ride this packet ahead of
+            # the fresh READY events: Coordinator before arena, the poll's
+            # apply order.
+            events = self._drain_control_pending_events() + ready_events
             packet = (
                 time.monotonic_ns(),
                 events,
@@ -3582,17 +3573,6 @@ class DTTargetController:
             if self._profile_maintenance:
                 self._drain_gc_trace_events()
                 self._maybe_dump_driver_stats(time.monotonic_ns())
-            rdma = getattr(self, "_rdma_endpoint", None)
-            if (
-                rdma is not None
-                and not self._target_poll_split
-                and self._profile_rdma_sender_trace
-            ):
-                # P5a (issue #313): the native slot-ready sender's stamps,
-                # as target_ready_publish / target_ready_cqe events.  With the
-                # poll split the sender completion ring drains in the control
-                # phase instead.
-                rdma.dump_sender_trace()
         if ring_publish_fatal:
             # A publication failure is fatal on the export rank; the other
             # ranks learn it here rather than through a per-wave broadcast.
@@ -3697,8 +3677,8 @@ class DTTargetController:
         Coordinator receive loop, pending-send flush, ring cleanup, arena
         releases, read proofs and expiry scans.  TP-relevant events are
         stashed and ride the next ready_sync packet in order, so every rank
-        applies them at the same loop point.  A no-op with the flag off."""
-        if not self._target_poll_split or not self.is_export_rank:
+        applies them at the same loop point."""
+        if not self.is_export_rank:
             return
         control_started_ns = time.monotonic_ns()
         events, control_parts = self._control_phase_export_rank()
@@ -6302,52 +6282,6 @@ class DTTargetController:
             self._pending_send = retained
             if blocked is None:
                 self._last_pending_send_block = None
-
-    def _poll_export_rank(self) -> tuple[list[tuple[str, str, object]], dict[str, int]]:
-        profile_receive = bool(getattr(self, "_profile_poll_splits", False))
-        receive_parts: dict[str, int] = {}
-        mark_ns = time.monotonic_ns()
-
-        def mark(name: str) -> None:
-            nonlocal mark_ns
-            if not profile_receive:
-                return
-            now_ns = time.monotonic_ns()
-            receive_parts[name] = now_ns - mark_ns
-            mark_ns = now_ns
-
-        if getattr(self, "_ring_publish_pending", None):
-            # Deferred §7.1 bookkeeping: Coordinator confirmation tasks for
-            # kernel-published waves, off the park critical path.
-            self._ring_publish_cleanup()
-        mark("ring_cleanup_ns")
-        self._flush_pending_send()
-        mark("flush_send_ns")
-
-        events: list[tuple[str, str, object]] = []
-        if self._candidate_arena is not None:
-            # Direct Draft completion is intentionally observed before the
-            # independent Coordinator retirement channel.
-            self._poll_ring_completions()
-            self._poll_ring_read_proofs()
-        mark("arena_notice_ns")
-        self._recv_coordinator_events(events)
-        mark("zmq_recv_ns")
-        if self._candidate_arena is not None:
-            self._candidate_arena.poll_releases()
-            self._candidate_arena.poll_cancelled()
-            self._poll_arena_ready(events)
-        mark("arena_complete_ns")
-        events.extend(self._expire_local_rounds())
-        mark("expire_rounds_ns")
-        self._expire_source_leases(now_ns=time.monotonic_ns())
-        mark("expire_leases_ns")
-        self._maybe_emit_lifecycle_status()
-        self._maybe_emit_target_stats(time.monotonic_ns())
-        mark("lifecycle_ns")
-        if self._profile_capacity_gauge:
-            self._emit_capacity_gauge(time.monotonic_ns())
-        return events, receive_parts
 
     def _ready_sync_export_rank(self) -> tuple[list[tuple[str, str, object]], dict[str, int]]:
         """P3 (issue #328): the loop-head half of the split poll — the
@@ -9173,7 +9107,7 @@ class DTTargetController:
     def _ring_publish_cleanup(self) -> None:
         """Deferred bookkeeping for kernel-published waves.
 
-        Runs from _poll_export_rank, off the park critical path.  A wave is
+        Runs from the control phase, off the park critical path.  A wave is
         processed once its record's seq word is visible in the Target's own
         ring mapping (the kernel has landed), so no GPU sync is needed; the
         per-request token ids are read back from the record itself.  With

@@ -1504,10 +1504,6 @@ class TargetCandidateArena:
         self._drop_peer_pending_acks(draft_session_id.encode())
         return retired
 
-    def has_active(self, transfer_id: str) -> bool:
-        with self._lock:
-            return transfer_id in self._active
-
     def _drop_peer_pending_acks(self, routing_id: bytes) -> None:
         """Forget deferred ACKs for a peer that can no longer receive them."""
 

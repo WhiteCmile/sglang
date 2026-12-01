@@ -695,20 +695,6 @@ class QueuePair:
             self.handle = None
 
 
-def _wait_one(
-    cq: CompletionQueue, what: str, deadline: float
-) -> tuple[int, int, int, int, int]:
-    while True:
-        completions = cq.poll(1_000_000)
-        if completions:
-            completion = completions[0]
-            if completion[1] != _IBV_WC_SUCCESS:
-                raise RdmaTransportError(f"{what} completed with status {completion[1]}")
-            return completion
-        if time.monotonic() >= deadline:
-            raise RdmaTransportError(f"{what} did not complete")
-
-
 class _TargetSession:
     """One Draft session's queue pairs on the Target."""
 
