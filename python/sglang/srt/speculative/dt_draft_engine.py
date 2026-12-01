@@ -194,8 +194,7 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # DFlash stage requires the earlier ones (checked in __init__), so the
 # legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
 # DT_DRAFT_SEND_LOOP=0 DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1
-# DT_DRAFT_ADMISSION= DT_DRAFT_SLOT_DECOUPLE=0 (and DT_DRAFT_GC= for the old
-# heap; DT_COORDINATOR_GC= in the Coordinator).
+# DT_DRAFT_ADMISSION= DT_DRAFT_SLOT_DECOUPLE=0.
 # Draft redesign D1 (issue #270): DFlash scratch is per batch, not per staging
 # slot, so a row is never held behind the batch that owns its landing buffer
 # (no compute-busy, no submit-time seal; the ring worker seals on overflow).
@@ -234,11 +233,10 @@ DEFAULT_DIRECT_PROPOSAL_ADMISSION_LIMIT = 64
 # batch bound (max_batch_size rows, feature_buffer_max_tokens) plus the KV and
 # req-row fit at ring admission are then the only proposal admission limits.
 DRAFT_ADMISSION_BOUND = os.environ.get("DT_DRAFT_ADMISSION", "bound") == "bound"
-# Draft redesign D7b (issue #295): DT_DRAFT_GC=managed freezes the Draft
-# process's warm heap.  A full (generation-2) collection scans the whole heap
-# with the scheduler loop stopped (0.36-0.54 s at r56); ~0.93 M of its objects
-# exist before serving starts (imported code) and serving adds only ~10 k.
-DRAFT_GC_MANAGED = os.environ.get("DT_DRAFT_GC", "managed") == "managed"
+# Draft redesign D7b (issue #295): freeze the Draft process's warm heap.  A full
+# (generation-2) collection scans the whole heap with the scheduler loop stopped
+# (0.36-0.54 s at r56); ~0.93 M of its objects exist before serving starts
+# (imported code) and serving adds only ~10 k.
 
 
 def _resolve_direct_proposal_admission_limit() -> int:
@@ -12857,15 +12855,14 @@ def main() -> None:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    if DRAFT_GC_MANAGED:
-        import gc
+    import gc
 
-        from sglang.srt.utils.common import freeze_gc
+    from sglang.srt.utils.common import freeze_gc
 
-        # Later collections, full ones included, then scan only what serving
-        # allocated.
-        gc.collect()
-        freeze_gc("DT Draft")
+    # Later collections, full ones included, then scan only what serving
+    # allocated.
+    gc.collect()
+    freeze_gc("DT Draft")
     try:
         engine.run()
     finally:
