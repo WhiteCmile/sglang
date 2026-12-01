@@ -189,12 +189,11 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
 # DFlash stage requires the earlier ones (checked in __init__), so the
 # legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
-# DT_DRAFT_SEND_LOOP=0 DT_DRAFT_CONTROL_LOOP=0 DT_RING_CONFIRMATION=1.
+# DT_DRAFT_SEND_LOOP=0 DT_RING_CONFIRMATION=1.
 # Draft redesign D5 (issue #274): a native thread owns the Coordinator socket
 # (dt_control.DraftControlLoop, issue #288) and the DFlash loop's idle tail
 # waits on the native wake word (dt_wake) for the same poll interval, so a
 # Coordinator message ends the wait at once.
-DRAFT_CONTROL_LOOP = os.environ.get("DT_DRAFT_CONTROL_LOOP", "1") == "1"
 # Draft redesign D8 (issue #277, design §7): the native publish worker also
 # watches each submitted batch's completion event, so a batch stops counting
 # against the depth gate at its GPU done rather than when this loop reaches
@@ -991,8 +990,7 @@ class FlashMTPDraftEngine:
     # scratch owner; class defaults keep __new__ fixtures on the non-DFlash shape.
     _slot_decouple = False
     _dflash_batch_seq = 0
-    # DT_DRAFT_CONTROL_LOOP (DFlash only): the scheduler wake word, or None
-    # for the legacy socket polling and idle sleep.
+    # D5 (DFlash only): the scheduler wake word; None for the other methods.
     _wake = None
     # Native ingress (DFlash only): rows come from the native READY
     # queue (design §5.1 DRAIN/FREEZE), not from mailbox takes.
@@ -1364,12 +1362,11 @@ class FlashMTPDraftEngine:
         self._send_loop = DRAFT_SEND_LOOP and self._is_dflash
         if self._send_loop and not (
             self._native_ingress
-            and DRAFT_CONTROL_LOOP
             and self.candidate_transport == "cuda-ipc"
         ):
             raise ValueError(
-                "DT_DRAFT_SEND_LOOP=1 requires native ingress, "
-                "DT_DRAFT_CONTROL_LOOP=1 and the cuda-ipc candidate transport"
+                "DT_DRAFT_SEND_LOOP=1 requires native ingress and the "
+                "cuda-ipc candidate transport"
             )
         # Draft redesign D10: the v2 scheduler gates on the send loop's
         # done_seq, waits on its DONE wake, and times its late freeze with
@@ -1508,7 +1505,7 @@ class FlashMTPDraftEngine:
             self._client.pool = self._kv_pool
             self._client.register_draft(timeout_s=registration_timeout_s)
             self._publish_capacity()
-            if DRAFT_CONTROL_LOOP and self._is_dflash:
+            if self._is_dflash:
                 from sglang.srt.speculative.dt_control import DraftControlLoop
                 from sglang.srt.speculative.dt_wake import DraftWake
 
