@@ -303,8 +303,8 @@ class StagedDFlashFeatureBatch:
     tasks: tuple[StagedDFlashTask, ...]
     descriptors_by_transfer: dict[str, object]
     # Kernel-published (§7.1) waves stage without descriptors or token-id
-    # tuples; their Coordinator confirmation tasks are built by the deferred
-    # cleanup in _ring_publish_cleanup.
+    # tuples; their Coordinator-bound catch-up copies are built by the
+    # deferred cleanup in _ring_publish_cleanup.
     ring_publish: bool = False
 
 
@@ -374,7 +374,7 @@ class RingPublishRecord:
 
 @dataclass(slots=True)
 class RingPublishWave:
-    """A kernel-published verify wave awaiting its deferred confirmation.
+    """A kernel-published verify wave awaiting its deferred cleanup.
 
     The ring records are authoritative for the Drafts; the cleanup rebuilds
     the Coordinator-bound copies from the records themselves (no GPU sync) and
@@ -451,10 +451,7 @@ class DTTargetController:
     _capacity_gauge_emit_ns = 0
     _target_stats_emit_ns = 0
     _arena_active_high_water = 0
-    # Class default keeps object-level constructions (CPU diagnostics) on the
-    # ring-confirmation path; __init__ replaces it with the env flag.
-    _ring_confirmation = True
-    # P4 lazy catch-up copies (DT_RING_CONFIRMATION=0, issue #329): the
+    # P4 lazy catch-up copies (issue #329): the
     # per-request latest undelivered same-host ring copy and its
     # transfer -> request index.  None on bare constructions; the helpers
     # below build them on first use.  The counters are plain ints.
@@ -756,51 +753,39 @@ class DTTargetController:
         # confirms neither, and drops both a SourceReadDone and a failure
         # result for a transfer it never accepted.
         self._remote_source_retirement: dict[str, str | None] = {}
-        # Authenticated candidate pushes (tombstones and successful rows)
-        # that landed while their round had no retirement waiter here yet
-        # (its Coordinator copy still pending): replayed when the round is
-        # retired.  Only rounds still unconfirmed in _direct_sent are
-        # recorded, and the set is pruned with that set, so it cannot grow
-        # past the pending-round population.
-        self._remote_source_proof_landed: set[str] = set()
         # Pairs the arena's record consumption (remote_record_listener ->
         # _consume_remote_source_proof, issue #223) with retirement and the
         # Coordinator ACK cleanup on the proof/retirement
-        # handshake: the waiter registry, the early-proof cache, and the
-        # unconfirmed-round set must be checked and mutated in one critical
-        # section, otherwise a landed proof is lost between two checks or
-        # recorded after the ACK cleanup that should have pruned it
-        # (CI review, PR #210).
+        # handshake: the waiter registry and the unconfirmed-round set must
+        # be checked and mutated in one critical section, otherwise a landed
+        # proof is lost between two checks or recorded after the ACK cleanup
+        # that should have pruned it (CI review, PR #210).
         self._remote_source_lock = threading.Lock()
         self._ring_revoked_sessions: dict[str, bool] = {}
         # Owner lease per request from Coordinator assignments:
         # request_id -> (draft_instance_id, draft_session_id, owner_epoch).
         self._draft_binding: dict[str, tuple[str, str, int]] = {}
         # Ring rounds written but not yet accepted by the Coordinator.
-        # Confirmation-free (DT_RING_CONFIRMATION=0, issue #329, the shared
-        # dt_protocol default): ring rounds are never submitted to the
-        # Coordinator, so no acceptance ever retires the set entry; the read
-        # proof (_poll_direct_ring_reads), the authenticated remote push
-        # proof (_consume_remote_source_proof) and owner revocation do.
+        # Confirmation-free (issue #329): same-host ring rounds are never
+        # submitted to the Coordinator, so no acceptance ever retires the set
+        # entry; the read proof (_poll_direct_ring_reads), the authenticated
+        # remote push proof (_consume_remote_source_proof) and owner
+        # revocation do.
         self._direct_sent: set[str] = set()
-        # P4 (DT_RING_CONFIRMATION=0, issue #329): confirmation-free Target,
-        # same flag and SSOT as the Draft engine and the Coordinator router.
-        # Ring rounds carry their own dispatch (the ring record the Draft
-        # consumes); the Target does not send their Coordinator copy per
-        # round.  Same-host copies are held — one per request, the latest —
-        # and flushed ahead of the next Coordinator-routed message about the
-        # request (a fallback RECONCILE, a cancel, a release), because the
-        # Coordinator's owner record must advance (router._absorb_ring_copy
-        # overwrites committed_kv_len) before that message's length/offset
-        # checks and cancel routing can see the round.  Cross-host rounds
-        # keep sending the copy per round: their source read is acknowledged
-        # through the Coordinator.  The ledger begins from Target-local
-        # state, the local v1 ring write no longer waits for a Coordinator
-        # submit, and remote ring rounds retire on the Draft's authenticated
-        # push proof with no accepted/unaccepted split.
-        from dt_protocol import ring_confirmation_enabled
-
-        self._ring_confirmation = ring_confirmation_enabled()
+        # P4 (issue #329): ring rounds carry their own dispatch (the ring
+        # record the Draft consumes); the Target does not send their
+        # Coordinator copy per round.  Same-host copies are held — one per
+        # request, the latest — and flushed ahead of the next
+        # Coordinator-routed message about the request (a fallback RECONCILE,
+        # a cancel, a release), because the Coordinator's owner record must
+        # advance (router._absorb_ring_copy overwrites committed_kv_len)
+        # before that message's length/offset checks and cancel routing can
+        # see the round.  Cross-host rounds keep sending the copy per round:
+        # their source read is acknowledged through the Coordinator.  The
+        # ledger begins from Target-local state, the local v1 ring write does
+        # not wait for a Coordinator submit, and remote ring rounds retire on
+        # the Draft's authenticated push proof with no accepted/unaccepted
+        # split.
         self._held_ring_copies: dict[str, DraftTask] = {}
         self._held_ring_copy_requests: dict[str, str] = {}
         # TP-relevant events the control phase produced; the next ready_sync
@@ -808,7 +793,6 @@ class DTTargetController:
         self._control_pending_events: list[tuple[str, str, object]] = []
         self._ring_publishers: dict[str, object] = {}  # session -> RingGpuPublisher
         self._ring_publish_pending: deque = deque()
-        self._ring_publish_transfers: set[str] = set()
         # Draft sessions whose ring publication is backpressured because a
         # wave's cleanup is arena-deferred: no new record may publish on that
         # ring until the deferred wave lands, or the modulo-reused destination
@@ -5394,8 +5378,8 @@ class DTTargetController:
         # Every wave in _ring_publish_pending had its publish kernel launched
         # (a wave enters the deque only after publisher.publish() succeeds),
         # so its record may already be on the ring even though no
-        # confirmation task was ever queued: the Draft can pull such a
-        # source before any Coordinator confirmation.  Release would let the
+        # Coordinator copy was ever queued: the Draft can pull such a
+        # source directly.  Release would let the
         # slot recycle under a potential reader, so quarantine each pending
         # wave instead; quarantine is always safe at shutdown.
         pending_waves = getattr(self, "_ring_publish_pending", None)
@@ -5728,7 +5712,7 @@ class DTTargetController:
         self._pending_send = retained
 
     def _begin_ring_round_local(self, task) -> None:
-        """Begin a ring round in the local ledger (DT_RING_CONFIRMATION=0).
+        """Begin a ring round in the local ledger.
 
         The round was dispatched by its ring record, which the owning Draft
         consumes directly; its Coordinator copy is not submitted with the
@@ -6005,52 +5989,50 @@ class DTTargetController:
             if getattr(self, "_direct_ring", False):
                 dispatchable, ring_plan = self._plan_direct_ring(dispatchable)
 
-            # P4 (DT_RING_CONFIRMATION=0, issue #329): ring rounds carry
-            # their own dispatch — the ring record the owning Draft consumes
-            # — so they never join the Coordinator batch as dispatches.
-            # Same-host copies are held (one per request, the latest) and
-            # catch-up flushed ahead of the next Coordinator-routed message
-            # about the request; cross-host rounds keep sending the copy per
-            # round because their source read is acknowledged through the
-            # Coordinator (owner decision, issue #329).  Only the unstamped
-            # remainder is routed; the local v1 ring write no longer waits
-            # for a Coordinator submit and each ring round begins in the
-            # local ledger instead.
+            # P4 (issue #329): ring rounds carry their own dispatch — the
+            # ring record the owning Draft consumes — so they never join the
+            # Coordinator batch as dispatches.  Same-host copies are held
+            # (one per request, the latest) and catch-up flushed ahead of the
+            # next Coordinator-routed message about the request; cross-host
+            # rounds keep sending the copy per round because their source
+            # read is acknowledged through the Coordinator (owner decision,
+            # issue #329).  Only the unstamped remainder is routed; the local
+            # v1 ring write does not wait for a Coordinator submit and each
+            # ring round begins in the local ledger instead.
             ring_tasks: list = []
-            if not self._ring_confirmation:
-                remote_sessions = getattr(self, "_remote_ring_sessions", None)
-                kept = []
-                for task in dispatchable:
-                    if not task.direct_ring_seq:
-                        kept.append(task)
-                    elif remote_sessions is not None and (
-                        task.transfer_id in remote_sessions
-                    ):
-                        kept.append(task)
-                        self._ring_copy_sent += 1
-                    else:
-                        ring_tasks.append(task)
-                dispatchable = tuple(kept)
-                if dispatchable:
-                    # A routed message about a request with a held copy must
-                    # never reach the Coordinator before the copy: flush the
-                    # copy first, on the same ordered socket.  On backpressure
-                    # the message (and this pass's reservations) stay put.
-                    if not self._flush_held_ring_copies(
-                        task.request_id for task in dispatchable
-                    ):
-                        remote_records = getattr(
-                            self, "_remote_ring_records", None
+            remote_sessions = getattr(self, "_remote_ring_sessions", None)
+            kept = []
+            for task in dispatchable:
+                if not getattr(task, "direct_ring_seq", 0):
+                    kept.append(task)
+                elif remote_sessions is not None and (
+                    task.transfer_id in remote_sessions
+                ):
+                    kept.append(task)
+                    self._ring_copy_sent += 1
+                else:
+                    ring_tasks.append(task)
+            dispatchable = tuple(kept)
+            if dispatchable:
+                # A routed message about a request with a held copy must
+                # never reach the Coordinator before the copy: flush the
+                # copy first, on the same ordered socket.  On backpressure
+                # the message (and this pass's reservations) stay put.
+                if not self._flush_held_ring_copies(
+                    task.request_id for task in dispatchable
+                ):
+                    remote_records = getattr(
+                        self, "_remote_ring_records", None
+                    )
+                    for transfer_id in reserved:
+                        if remote_records is not None and (
+                            transfer_id in remote_records
+                        ):
+                            continue
+                        self._candidate_arena.cancel(
+                            transfer_id, remote_quiescent=True
                         )
-                        for transfer_id in reserved:
-                            if remote_records is not None and (
-                                transfer_id in remote_records
-                            ):
-                                continue
-                            self._candidate_arena.cancel(
-                                transfer_id, remote_quiescent=True
-                            )
-                        break
+                    break
             ring_tasks = tuple(ring_tasks)
 
             submitted_ns = 0
@@ -6064,13 +6046,12 @@ class DTTargetController:
                     entries=tuple(dispatchable),
                     sent_ns=time.monotonic_ns(),
                 )
-                if not self._ring_confirmation:
-                    self._fallback_reconcile_sent += sum(
-                        1
-                        for task in dispatchable
-                        if task.kind == DraftTaskKind.RECONCILE
-                        and not task.direct_ring_seq
-                    )
+                self._fallback_reconcile_sent += sum(
+                    1
+                    for task in dispatchable
+                    if task.kind == DraftTaskKind.RECONCILE
+                    and not task.direct_ring_seq
+                )
                 remote_records = getattr(self, "_remote_ring_records", None)
                 try:
                     submitted = self._client.submit(dispatch_batch)
@@ -6097,9 +6078,8 @@ class DTTargetController:
                     break
                 submitted_ns = time.monotonic_ns()
             if ring_plan:
-                # With ring confirmation this publishes after the
-                # Coordinator submit succeeded; confirmation-free it publishes
-                # without any submit.  A routed-submit backpressure above
+                # Confirmation-free (issue #329) this publishes without any
+                # Coordinator submit.  A routed-submit backpressure above
                 # breaks out before here: the wave stays queued and its
                 # remote records keep their stamps for the next pass.
                 self._write_direct_ring(ring_plan)
@@ -6591,7 +6571,6 @@ class DTTargetController:
                 {
                     "instance": self.instance_id,
                     "observed_ns": now_ns,
-                    "ring_confirmation": int(self._ring_confirmation),
                     "ring_copy_suppressed": self._ring_copy_suppressed,
                     "ring_copy_sent": self._ring_copy_sent,
                     "ring_copy_flushed": self._ring_copy_flushed,
@@ -7443,9 +7422,8 @@ class DTTargetController:
         """Drop unconfirmed-round bookkeeping once the Coordinator confirms.
 
         Accepted and duplicate rounds retire their source on the relayed
-        SourceReadDone, so the publish-time session marker and any proof
-        recorded while the round was still unconfirmed have no waiter left
-        to serve; keeping either would grow without bound (CI review,
+        SourceReadDone, so the publish-time session marker has no waiter
+        left to serve; keeping it would grow without bound (CI review,
         PR #210).  One critical section with the completion thread's
         waiter/cache check.
         """
@@ -7455,9 +7433,6 @@ class DTTargetController:
         confirmed = (*accepted_transfer_ids, *duplicate_transfer_ids)
         with self._remote_source_guard():
             direct_sent.difference_update(confirmed)
-            landed = getattr(self, "_remote_source_proof_landed", None)
-            if landed is not None:
-                landed.difference_update(confirmed)
             ring_sessions = getattr(self, "_remote_ring_sessions", None)
             if ring_sessions is not None:
                 for transfer_id in confirmed:
@@ -7489,7 +7464,6 @@ class DTTargetController:
             # local without this marker (CI review, PR #210).
             ring_sessions = getattr(self, "_remote_ring_sessions", None)
             remote = ring_sessions is not None and transfer_id in ring_sessions
-            replay = False
             revoked_quiescent: bool | None = None
             # One critical section: discarding the unconfirmed marker,
             # registering the waiter (with the publish-time session id;
@@ -7513,14 +7487,8 @@ class DTTargetController:
                         revoked_quiescent = self._ring_revoked_sessions.get(
                             session_id
                         )
-                    landed = getattr(self, "_remote_source_proof_landed", None)
                     if revoked_quiescent is None:
                         retirement[transfer_id] = session_id
-                        if landed is not None and transfer_id in landed:
-                            landed.discard(transfer_id)
-                            replay = True
-                    elif landed is not None:
-                        landed.discard(transfer_id)
             self._release_candidate_destination(transfer_id, remote_quiescent=False)
             if remote:
                 # A remote record has no early read proof and the Coordinator
@@ -7543,12 +7511,6 @@ class DTTargetController:
                     else:
                         self._quarantine_source_slot(transfer_id)
                     return
-                if replay:
-                    # The Draft's push may also have landed before this
-                    # registration (its own abandon under Coordinator
-                    # backpressure); that proof was recorded in
-                    # _remote_source_proof_landed and is replayed now.
-                    self._consume_remote_source_proof(transfer_id)
             return
         self._release_source_slot(transfer_id)
         self._release_candidate_destination(transfer_id, remote_quiescent=True)
@@ -7562,13 +7524,6 @@ class DTTargetController:
         and producer tag, so the round's source read is complete or never
         started: either way the lease is quiescent and the bounded pool
         reclaims it here.
-
-        With ring confirmation, accepted rounds retire on the relayed
-        SourceReadDone instead, and a proof landing while its round has no
-        waiter (the Coordinator never accepted it, so its copy can sit in
-        _pending_send through Draft-side abandons) is recorded in
-        ``_remote_source_proof_landed`` and replayed by
-        ``_retire_unaccepted_transfer``.
 
         Confirmation-free (issue #329) there is no acceptance event to split
         rounds by: the accepted/unaccepted distinction is gone, and every
@@ -7593,19 +7548,11 @@ class DTTargetController:
                 direct_sent = getattr(self, "_direct_sent", None)
                 if direct_sent is None or transfer_id not in direct_sent:
                     return
-                if self._ring_confirmation:
-                    # No waiter (yet).  Only a round the Coordinator has not
-                    # confirmed can gain one later; recording its proof costs
-                    # one entry for the lifetime of its pending round.
-                    landed = getattr(self, "_remote_source_proof_landed", None)
-                    if landed is not None:
-                        landed.add(transfer_id)
-                    return
                 # Confirmation-free: this round will never be Coordinator
                 # accepted, so no retirement waiter and no replay are coming;
                 # the proof retires it directly.
                 apply_proof = True
-            if apply_proof and not self._ring_confirmation:
+            if apply_proof:
                 # No acceptance ACK will clean the unconfirmed-round
                 # bookkeeping; the proof is the round's terminal event.
                 direct_sent = getattr(self, "_direct_sent", None)
@@ -8368,7 +8315,7 @@ class DTTargetController:
         None when the wave is ineligible and the caller must fall back to the
         Python publication path.  Scalars and fences are precomputed by the
         caller's shared derivation (identical on every rank).  The heavy
-        bookkeeping (descriptors, Coordinator confirmation tasks, ledger
+        bookkeeping (descriptors, Coordinator-bound catch-up copies, ledger
         updates) is deferred to _ring_publish_cleanup, which rebuilds the
         per-request token data from the ring records themselves without a GPU
         sync.
@@ -8884,11 +8831,10 @@ class DTTargetController:
         Runs from the control phase, off the park critical path.  A wave is
         processed once its record's seq word is visible in the Target's own
         ring mapping (the kernel has landed), so no GPU sync is needed; the
-        per-request token ids are read back from the record itself.  With
-        ring confirmation (DT_RING_CONFIRMATION=1) the cleanup also builds
-        the Coordinator confirmation copies; confirmation-free (issue #329)
-        it registers the rounds in the local ledger and retains their
-        catch-up copies (kernel publish is same-host only).
+        per-request token ids are read back from the record itself.
+        Confirmation-free (issue #329) it registers the rounds in the local
+        ledger and retains their catch-up copies (kernel publish is
+        same-host only).
         """
 
         import struct as _struct
@@ -9094,9 +9040,7 @@ class DTTargetController:
                     # retained, so the slot must still show this record's seq;
                     # if it does not, writing the old seq would clobber a
                     # newer wave's destinations (its cancelled rows would lose
-                    # their only terminal signal).  Skip the ring write: with
-                    # ring confirmation the live rows still carry their
-                    # destinations on the Coordinator copies built below;
+                    # their only terminal signal).  Skip the ring write:
                     # confirmation-free that is unrecoverable (the Draft
                     # holds the push with no copy coming), so it must not
                     # happen — publication backpressure guarantees it.
@@ -9168,7 +9112,6 @@ class DTTargetController:
                     wave.slot_id,
                     wave.generation,
                 )
-            tasks = []
             for record in wave.records:
                 specs = record.specs
                 record_counts = record.record[2]
@@ -9225,74 +9168,59 @@ class DTTargetController:
                         candidate_destination=destinations.get(transfer_id),
                     )
                     binding = self._draft_binding.get(spec[0])
-                    if self._ring_confirmation:
-                        # Pre-stamped: the record is already on the ring, so
-                        # the planner only authorizes the owner lease (no
-                        # second write) and the copy is confirmation-only.
-                        tasks.append(ring_task)
-                        self._ring_publish_transfers.add(transfer_id)
-                        if binding is not None:
-                            self._lease_marks.append((transfer_id, binding[0]))
-                    else:
-                        # Confirmation-free (issue #329): no per-round copy.
-                        # The round begins in the local ledger here, where its
-                        # destination reservation is complete, and the owner
-                        # lease supplies the assignment acceptance.  The owner
-                        # lease must also authorize the arena: with ring
-                        # confirmation that ran in _plan_direct_ring's
-                        # confirmation-only branch, which confirmation-free
-                        # rounds never reach, so without it the Draft's
-                        # candidate push is rejected and the round never
-                        # completes (gate-measured, issue #329).  The wave's
-                        # Coordinator copy is retained as the request's
-                        # catch-up copy: kernel publish is same-host only
-                        # (remote waves publish per round on the remote ring),
-                        # so it is held here and flushed ahead of the
-                        # request's next Coordinator-routed message.
-                        self._begin_ring_round_local(ring_task)
-                        self._hold_ring_copy(ring_task)
-                        if binding is not None:
-                            self._ledger.mark_lease_dispatched(
-                                transfer_id, draft_instance_id=binding[0]
-                            )
-                            destination = ring_task.candidate_destination
-                            if destination is not None:
-                                try:
-                                    self._candidate_arena.authorize(
-                                        DraftAssignment(
-                                            transfer_id=transfer_id,
-                                            draft_instance_id=binding[0],
-                                            draft_session_id=binding[1],
-                                            authorization_nonce=(
-                                                destination.authorization_nonce
-                                            ),
-                                            owner_epoch=binding[2],
-                                        )
+                    # Confirmation-free (issue #329): no per-round copy.
+                    # The round begins in the local ledger here, where its
+                    # destination reservation is complete, and the owner
+                    # lease supplies the assignment acceptance.  The owner
+                    # lease must also authorize the arena: without it the
+                    # Draft's candidate push is rejected and the round never
+                    # completes (gate-measured, issue #329).  The wave's
+                    # Coordinator copy is retained as the request's
+                    # catch-up copy: kernel publish is same-host only
+                    # (remote waves publish per round on the remote ring),
+                    # so it is held here and flushed ahead of the
+                    # request's next Coordinator-routed message.
+                    self._begin_ring_round_local(ring_task)
+                    self._hold_ring_copy(ring_task)
+                    if binding is not None:
+                        self._ledger.mark_lease_dispatched(
+                            transfer_id, draft_instance_id=binding[0]
+                        )
+                        destination = ring_task.candidate_destination
+                        if destination is not None:
+                            try:
+                                self._candidate_arena.authorize(
+                                    DraftAssignment(
+                                        transfer_id=transfer_id,
+                                        draft_instance_id=binding[0],
+                                        draft_session_id=binding[1],
+                                        authorization_nonce=(
+                                            destination.authorization_nonce
+                                        ),
+                                        owner_epoch=binding[2],
                                     )
-                                    if profile_event_enabled("target_authorize"):
-                                        self._profile_emit(
-                                            "target_authorize",
-                                            transfer_id=transfer_id,
-                                            request_id=spec[0],
-                                            round_id=spec[2],
-                                            draft_session_id=binding[1],
-                                            ring_seq=int(record.wave_seq),
-                                            authorized_ns=time.monotonic_ns(),
-                                        )
-                                except CandidateTransportError:
-                                    logger.warning(
-                                        "owner lease cannot authorize %s; "
-                                        "confirmation-free round has no copy",
-                                        transfer_id,
+                                )
+                                if profile_event_enabled("target_authorize"):
+                                    self._profile_emit(
+                                        "target_authorize",
+                                        transfer_id=transfer_id,
+                                        request_id=spec[0],
+                                        round_id=spec[2],
+                                        draft_session_id=binding[1],
+                                        ring_seq=int(record.wave_seq),
+                                        authorized_ns=time.monotonic_ns(),
                                     )
+                            except CandidateTransportError:
+                                logger.warning(
+                                    "owner lease cannot authorize %s; "
+                                    "confirmation-free round has no copy",
+                                    transfer_id,
+                                )
                     self._ring_unproven[transfer_id] = record.session_id
                     self._direct_sent.add(transfer_id)
                     self._ring_outstanding[record.session_id].append(
                         (record.wave_seq, transfer_id, (wave.slot_id, wave.generation))
                     )
-            if tasks:
-                self._queue_task_batch(tuple(tasks))
-                self._flush_pending_send()
             if profile_event_enabled("target_ring_publish"):
                 for record in wave.records:
                     self._profile_emit(
@@ -9400,11 +9328,11 @@ class DTTargetController:
         """Choose owner-known rounds for the ring and stamp their ring seq.
 
         Remote ring records are published here, before the Coordinator batch
-        goes out, so a stamped (confirmation-only) copy never names a record
-        whose write failed; local ring records stay planned for the
-        post-submit publish.  Confirmation-free (issue #329) the stamped
-        rounds never join a Coordinator batch at all: the local write happens
-        without any submit and the round begins in the local ledger.
+        goes out, so a stamped copy never names a record whose write failed;
+        local ring records stay planned for the post-submit publish.
+        Confirmation-free (issue #329) the same-host stamped rounds never
+        join a Coordinator batch at all: the local write happens without any
+        submit and the round begins in the local ledger.
         """
 
         from dt_protocol import DraftTaskKind
@@ -9427,45 +9355,6 @@ class DTTargetController:
         plan = []
         stamped = []
         for task in tasks:
-            if task.direct_ring_seq and task.transfer_id in getattr(
-                self, "_ring_publish_transfers", ()
-            ):
-                # Kernel-published wave: the record is already on the ring,
-                # so this Coordinator copy is confirmation-only and must not
-                # be planned for a second ring write.  The owner lease still
-                # needs its push authorization.
-                self._ring_publish_transfers.discard(task.transfer_id)
-                rp_binding = self._draft_binding.get(task.request_id)
-                if rp_binding is not None and task.candidate_destination is not None:
-                    try:
-                        self._candidate_arena.authorize(
-                            DraftAssignment(
-                                transfer_id=task.transfer_id,
-                                draft_instance_id=rp_binding[0],
-                                draft_session_id=rp_binding[1],
-                                authorization_nonce=(
-                                    task.candidate_destination.authorization_nonce
-                                ),
-                                owner_epoch=rp_binding[2],
-                            )
-                        )
-                        if profile_event_enabled("target_authorize"):
-                            self._profile_emit(
-                                "target_authorize",
-                                transfer_id=task.transfer_id,
-                                request_id=task.request_id,
-                                round_id=task.round_id,
-                                draft_session_id=rp_binding[1],
-                                ring_seq=int(task.direct_ring_seq or 0),
-                                authorized_ns=time.monotonic_ns(),
-                            )
-                    except CandidateTransportError:
-                        logger.warning(
-                            "owner lease cannot authorize %s; confirmation only",
-                            task.transfer_id,
-                        )
-                stamped.append(task)
-                continue
             binding = self._draft_binding.get(task.request_id)
             writer = None
             # A record already written for this transfer (its first submit
@@ -9535,11 +9424,11 @@ class DTTargetController:
                 continue
             if getattr(writer, "is_remote", False):
                 # Publish the remote record BEFORE the Coordinator copy goes
-                # out: a stamped copy is confirmation-only at the Draft, so
-                # the stamp in the batch must never name a record whose
-                # write failed.  A failed write retires this session's ring
-                # writer and the round goes out unstamped, over the
-                # Coordinator relay.
+                # out: the Coordinator absorbs the stamped copy without ever
+                # seeing the ring, so the stamp in the batch must never name
+                # a record whose write failed.  A failed write retires this
+                # session's ring writer and the round goes out unstamped,
+                # over the Coordinator relay.
                 written_ns = time.monotonic_ns()
                 source = task.source
                 # Install the unconfirmed-round bookkeeping BEFORE the write:
@@ -9574,7 +9463,6 @@ class DTTargetController:
                     with self._remote_source_guard():
                         self._direct_sent.discard(task.transfer_id)
                         self._remote_ring_sessions.pop(task.transfer_id, None)
-                        self._remote_source_proof_landed.discard(task.transfer_id)
                     raise
                 if seq is None:
                     # The record never reached the ring: roll the bookkeeping
@@ -9582,7 +9470,6 @@ class DTTargetController:
                     with self._remote_source_guard():
                         self._direct_sent.discard(task.transfer_id)
                         self._remote_ring_sessions.pop(task.transfer_id, None)
-                        self._remote_source_proof_landed.discard(task.transfer_id)
                     self._retire_failed_ring_writer(session_id, writer)
                     stamped.append(task)
                     continue
@@ -9632,11 +9519,9 @@ class DTTargetController:
         push legs keep serving that Coordinator-relay fallback, and the
         candidate arena and the bindings keep the session's producer
         authorization.  Remote ring rounds never reach ``_ring_outstanding``
-        (no early read proof exists remotely): with ring confirmation,
-        accepted rounds retire on the relayed SourceReadDone and
-        retired-unaccepted rounds on the Draft's authenticated candidate
-        tombstone; confirmation-free (issue #329) every remote ring round
-        retires on that authenticated proof.
+        (no early read proof exists remotely): confirmation-free
+        (issue #329) every remote ring round retires on the Draft's
+        authenticated candidate proof.
         """
 
         if draft_session_id in self._ring_revoked_sessions:
@@ -9674,8 +9559,7 @@ class DTTargetController:
     def _write_direct_ring(self, plan) -> None:
         """Publish planned local ring entries.
 
-        With ring confirmation this runs after the Coordinator submit
-        succeeded; confirmation-free (issue #329) there is no submit, the
+        Confirmation-free (issue #329) there is no per-round submit: the
         caller publishes the plan as soon as it is formed.
         """
 
@@ -9783,11 +9667,10 @@ class DTTargetController:
                 blocked_since.pop(draft_session_id, None)
                 outstanding.popleft()
                 self._ring_unproven.pop(transfer_id, None)
-                if not self._ring_confirmation:
-                    # Confirmation-free (issue #329): no acceptance ACK will
-                    # retire the unconfirmed-ring-round marker for a local
-                    # round; the read proof is its terminal event.
-                    self._direct_sent.discard(transfer_id)
+                # Confirmation-free (issue #329): no acceptance ACK will
+                # retire the unconfirmed-ring-round marker for a local
+                # round; the read proof is its terminal event.
+                self._direct_sent.discard(transfer_id)
                 if profile_event_enabled("target_ring_read_proven"):
                     # H5, same-host (issue #303): the Draft worker's
                     # INPUT_READY read proof was first seen by this poll.
@@ -9870,10 +9753,9 @@ class DTTargetController:
         outstanding = self._ring_outstanding.pop(draft_session_id, deque())
         for _seq, transfer_id, pull in outstanding:
             self._ring_unproven.pop(transfer_id, None)
-            if not self._ring_confirmation:
-                # Confirmation-free (issue #329): no acceptance ACK cleans
-                # the local rounds' unconfirmed markers either.
-                self._direct_sent.discard(transfer_id)
+            # Confirmation-free (issue #329): no acceptance ACK cleans
+            # the local rounds' unconfirmed markers either.
+            self._direct_sent.discard(transfer_id)
             if pull is None:
                 continue
             if quiescent:
@@ -9902,31 +9784,30 @@ class DTTargetController:
                 self._release_source_slot(retired_id)
             for retired_id in quarantine_ids:
                 self._quarantine_source_slot(retired_id)
-        if not self._ring_confirmation:
-            # Confirmation-free (issue #329): the session's remote ring
-            # rounds have no retirement waiters and no acceptance ACKs; the
-            # fence above is their terminal event.  Release or quarantine
-            # their source leases exactly like the waiters, and clean the
-            # unconfirmed-round bookkeeping so it cannot leak.
-            release_ids = []
-            quarantine_ids = []
-            with self._remote_source_guard():
-                for retired_id, session_id in tuple(
-                    self._remote_ring_sessions.items()
-                ):
-                    if session_id != draft_session_id:
-                        continue
-                    self._remote_ring_sessions.pop(retired_id)
-                    self._direct_sent.discard(retired_id)
-                    self._remote_ring_records.pop(retired_id, None)
-                    self._remote_ring_destinations.pop(retired_id, None)
-                    (release_ids if quiescent else quarantine_ids).append(
-                        retired_id
-                    )
-            for retired_id in release_ids:
-                self._release_source_slot(retired_id)
-            for retired_id in quarantine_ids:
-                self._quarantine_source_slot(retired_id)
+        # Confirmation-free (issue #329): the session's remote ring
+        # rounds have no retirement waiters and no acceptance ACKs; the
+        # fence above is their terminal event.  Release or quarantine
+        # their source leases exactly like the waiters, and clean the
+        # unconfirmed-round bookkeeping so it cannot leak.
+        release_ids = []
+        quarantine_ids = []
+        with self._remote_source_guard():
+            for retired_id, session_id in tuple(
+                self._remote_ring_sessions.items()
+            ):
+                if session_id != draft_session_id:
+                    continue
+                self._remote_ring_sessions.pop(retired_id)
+                self._direct_sent.discard(retired_id)
+                self._remote_ring_records.pop(retired_id, None)
+                self._remote_ring_destinations.pop(retired_id, None)
+                (release_ids if quiescent else quarantine_ids).append(
+                    retired_id
+                )
+        for retired_id in release_ids:
+            self._release_source_slot(retired_id)
+        for retired_id in quarantine_ids:
+            self._quarantine_source_slot(retired_id)
         if self._candidate_arena is not None:
             self._candidate_arena.revoke_producer(draft_session_id, quiescent=quiescent)
         for request_id, binding in tuple(self._draft_binding.items()):

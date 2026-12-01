@@ -3511,59 +3511,6 @@ def test_stranded_parked_round_times_out_without_ledger_entry() -> None:
     assert unfenced.failure is None
 
 
-def test_unconfirmed_direct_expiry_publishes_failure() -> None:
-    # Abandoning a never-confirmed ring task owes the owning Target a
-    # terminal failure instead of a silent drop.
-    engine = object.__new__(FlashMTPDraftEngine)
-    task = SimpleNamespace(
-        transfer_id="target-0:request-0:3:1",
-        request_id="request-0",
-        round_id=3,
-        attempt=1,
-        target_instance_id="target-0",
-    )
-    engine.instance_id = "draft-0"
-    engine.EntryStatus = EntryStatus
-    engine._unconfirmed_direct = {task.transfer_id: 0}
-    engine._held_direct_results = {task.transfer_id: object()}
-    engine._held_direct_source_done = {task.transfer_id: [object()]}
-    engine._pending_ids = {task.transfer_id}
-    engine._ring_pending_ids = {task.transfer_id}
-    engine._direct_tasks_by_transfer = {task.transfer_id: task}
-    engine._ring_record_positions = {task.transfer_id: (object(), 0)}
-    engine._ring_retired = {}
-    engine._cancelled_ids = set()
-    engine._result_sequence = 0
-    engine._delivery_outbox = RetryOutbox(retry_interval_ns=1)
-    engine._flush_reliable_outbox = lambda: None
-
-    engine._expire_unconfirmed_direct()
-
-    assert not engine._unconfirmed_direct
-    assert not engine._held_direct_results
-    assert not engine._held_direct_source_done
-    assert not engine._pending_ids
-    assert not engine._ring_pending_ids
-    assert not engine._direct_tasks_by_transfer
-    assert not engine._ring_record_positions
-    # The drop reported the transfer: a late Coordinator copy must not
-    # publish a duplicate failure.
-    assert engine._ring_retired[task.transfer_id] is False
-    pending = engine._delivery_outbox.pending()
-    assert len(pending) == 1
-    operation, _batch_id, message = pending[0]
-    assert operation == "result"
-    assert len(message.entries) == 1
-    entry = message.entries[0]
-    assert entry.transfer_id == task.transfer_id
-    assert entry.request_id == "request-0"
-    assert entry.round_id == 3
-    assert entry.attempt == 1
-    assert entry.target_instance_id == "target-0"
-    assert entry.status == EntryStatus.FINAL_ERROR
-    assert entry.error_code == "TimeoutError"
-
-
 def test_dflash_overlap_routes_staged_feature_boundaries_in_fifo_order() -> None:
     controller = object.__new__(DTTargetController)
     controller.is_token_only = False
@@ -3725,24 +3672,32 @@ def test_chunked_feature_dispatch_only_blocks_the_prior_request() -> None:
         transfer_id="transfer-1",
         round_id=1,
         requires_proposal=True,
+        kind=None,
+        direct_ring_seq=0,
     )
     ready_1 = SimpleNamespace(
         request_id="request-1",
         transfer_id="transfer-2",
         round_id=0,
         requires_proposal=True,
+        kind=None,
+        direct_ring_seq=0,
     )
     blocked_2 = SimpleNamespace(
         request_id="request-0",
         transfer_id="transfer-3",
         round_id=2,
         requires_proposal=True,
+        kind=None,
+        direct_ring_seq=0,
     )
     ready_2 = SimpleNamespace(
         request_id="request-2",
         transfer_id="transfer-4",
         round_id=0,
         requires_proposal=True,
+        kind=None,
+        direct_ring_seq=0,
     )
     batches = (
         TargetTaskBatch(

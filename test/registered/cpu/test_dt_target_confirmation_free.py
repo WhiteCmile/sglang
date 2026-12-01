@@ -1,4 +1,4 @@
-"""CPU contracts of the Target's confirmation-free mode (DT_RING_CONFIRMATION=0).
+"""CPU contracts of the Target's confirmation-free ring flow (issue #329).
 
 The per-PR GPU gate runs the confirmation-free default, so these pin the
 contracts nothing else checks before the Target stops sending its per-round
@@ -187,7 +187,6 @@ def _cleanup_controller():
     c.is_persistent = True
     c.candidate_transport = "cuda-ipc"
     c._direct_ring = True
-    c._ring_confirmation = False  # the confirmation-free Target under test
     c._held_ring_copies = {}
     c._held_ring_copy_requests = {}
     c._ledger = TargetRoundLedger(target_instance_id="target")
@@ -296,7 +295,6 @@ def test_cleanup_confirmation_free_begins_local_ledger():
         )
     }
     c._source_slot_by_transfer = {}
-    c._ring_publish_transfers = set()
     c._ring_unproven = {}
     c._lease_marks = []
     c._direct_sent = set()
@@ -311,7 +309,6 @@ def test_cleanup_confirmation_free_begins_local_ledger():
     # No per-round copy is queued; each round's copy is held as its
     # request's catch-up copy instead.
     assert not queued
-    assert not c._ring_publish_transfers
     assert not c._lease_marks
     assert len(published) == 1
     assert not c._ring_publish_pending
@@ -353,13 +350,12 @@ def test_cleanup_confirmation_free_begins_local_ledger():
     )
 
 
-def _flush_controller(ring_confirmation: bool):
+def _flush_controller():
     c = object.__new__(target.DTTargetController)
     c.is_export_rank = True
     c.is_persistent = True
     c.candidate_transport = "cuda-ipc"
     c._direct_ring = True
-    c._ring_confirmation = ring_confirmation
     c.instance_id = "target"
     c._batch_sequence = 0
     c._pending_send = deque()
@@ -398,7 +394,7 @@ def _queued_batch(*tasks):
 
 
 def test_flush_confirmation_free_holds_ring_copies_and_routes_the_remainder():
-    c, submitted, _ = _flush_controller(ring_confirmation=False)
+    c, submitted, _ = _flush_controller()
     ring_task = _task(
         "t-ring", "req-ring", ring_seq=7, destination=_Destination()
     )
@@ -428,7 +424,7 @@ def test_flush_confirmation_free_holds_ring_copies_and_routes_the_remainder():
 
     # An all-ring flush submits nothing at all: zero Coordinator messages,
     # the copy held.
-    c2, submitted2, _ = _flush_controller(ring_confirmation=False)
+    c2, submitted2, _ = _flush_controller()
     c2._pending_send.append(
         _queued_batch(
             _task("t-ring-2", "req-ring-2", ring_seq=8, destination=_Destination()),
@@ -445,7 +441,7 @@ def test_flush_confirmation_free_holds_ring_copies_and_routes_the_remainder():
 
 
 def test_flush_catchup_flushes_held_copy_before_the_fallback_reconcile():
-    c, submitted, _ = _flush_controller(ring_confirmation=False)
+    c, submitted, _ = _flush_controller()
     c._write_direct_ring = lambda plan: None
     c._plan_direct_ring = lambda tasks: (tasks, ())
 
@@ -489,7 +485,7 @@ def test_flush_catchup_flushes_held_copy_before_the_fallback_reconcile():
 
 
 def test_flush_cross_host_ring_copy_stays_in_the_batch():
-    c, submitted, _ = _flush_controller(ring_confirmation=False)
+    c, submitted, _ = _flush_controller()
     ring_task = _task(
         "t-remote", "req-remote", ring_seq=9, destination=_Destination()
     )
@@ -508,27 +504,6 @@ def test_flush_cross_host_ring_copy_stays_in_the_batch():
     assert c._ring_copy_suppressed == 0
 
 
-def test_flush_ring_confirmation_keeps_ring_copies_in_the_batch():
-    c, submitted, _ = _flush_controller(ring_confirmation=True)
-    ring_task = _task(
-        "t-ring", "req-ring", ring_seq=7, destination=_Destination()
-    )
-    c._pending_send.append(_queued_batch(ring_task))
-    written = []
-    plan = (("session", object(), ring_task, b"payload"),)
-    c._write_direct_ring = lambda plan_arg: written.append(plan_arg)
-    c._plan_direct_ring = lambda tasks: (tasks, plan)
-    c._flush_pending_send()
-    # Ring confirmation (DT_RING_CONFIRMATION=1): the stamped copy still
-    # rides the Coordinator batch and the local write still follows the
-    # submit; nothing is held.
-    assert [task.transfer_id for task in submitted[0].entries] == ["t-ring"]
-    assert written == [plan]
-    assert c._ledger.get("t-ring") is not None
-    assert not c._held_ring_copies
-    assert c._ring_copy_suppressed == 0
-
-
 def _outbox_controller():
     """Confirmation-free controller with the real outbox flush and a
     capturing client, for the catch-up-before-cancel/release ordering."""
@@ -538,7 +513,6 @@ def _outbox_controller():
     c.is_persistent = True
     c.candidate_transport = "cuda-ipc"
     c._direct_ring = True
-    c._ring_confirmation = False
     c.instance_id = "target"
     c._batch_sequence = 0
     c._pending_send = deque()
@@ -657,7 +631,7 @@ def _candidate_destination(transfer_id, *, generation=1, nonce=12345):
 def _router():
     from dt_coordinator import CoordinatorRouter
 
-    router = CoordinatorRouter(terminal_ttl_ns=10_000_000_000, ring_confirmation=False)
+    router = CoordinatorRouter(terminal_ttl_ns=10_000_000_000)
     router.register_target("target", candidate_arena=_candidate_registration())
     router.register_draft(
         "draft-0",
@@ -837,14 +811,12 @@ def test_remote_source_proof_retires_every_ring_round_confirmation_free():
     import threading
 
     c = object.__new__(target.DTTargetController)
-    c._ring_confirmation = False
     c._remote_source_lock = threading.Lock()
     c._remote_source_retirement = {}
     c._direct_sent = {"t-1"}
     c._remote_ring_sessions = {"t-1": "sess"}
     c._remote_ring_records = {}
     c._remote_ring_destinations = {}
-    c._remote_source_proof_landed = set()
     read_done = []
     c.is_feature_backed = True
     c.is_token_only = False
@@ -875,20 +847,3 @@ def test_remote_source_proof_retires_every_ring_round_confirmation_free():
     assert not c._remote_ring_sessions
     assert not c._source_slot_by_transfer
     assert not c._source_deadline_by_transfer
-
-    # Ring confirmation (DT_RING_CONFIRMATION=1): the same early proof has no
-    # waiter and no acceptance, so it is only cached for the retire replay.
-    c2 = object.__new__(target.DTTargetController)
-    c2._ring_confirmation = True
-    c2._remote_source_lock = threading.Lock()
-    c2._remote_source_retirement = {}
-    c2._direct_sent = {"t-1"}
-    c2._remote_ring_sessions = {"t-1": "sess"}
-    c2._remote_ring_records = {}
-    c2._remote_ring_destinations = {}
-    c2._remote_source_proof_landed = set()
-    c2._source_slot_by_transfer = {"t-1": (3, 11)}
-    c2._consume_remote_source_proof("t-1")
-    assert c2._remote_source_proof_landed == {"t-1"}
-    assert c2._direct_sent == {"t-1"}
-    assert c2._source_slot_by_transfer == {"t-1": (3, 11)}

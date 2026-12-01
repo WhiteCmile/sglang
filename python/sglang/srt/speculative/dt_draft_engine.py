@@ -12,7 +12,7 @@ import signal
 import time
 import uuid
 from array import array
-from collections import OrderedDict, defaultdict, deque
+from collections import defaultdict, deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 from functools import partial
@@ -164,11 +164,6 @@ class _GraphedDFlashMaterializer:
             self._cache_loc[rows:bucket].zero_()
             self._positions[rows:bucket].zero_()
         self._graphs[bucket].replay()
-# A direct dispatch never confirmed by the Coordinator is dropped from local
-# accounting this long after its task deadline, once its result is held.
-UNCONFIRMED_DIRECT_GRACE_NS = 1_000_000_000
-
-
 def _select_candidate_rows(rows: torch.Tensor, indices: list[int]) -> torch.Tensor:
     """Select ordered candidate rows without blocking the serving loop.
 
@@ -207,21 +202,20 @@ DRAFT_LATE_FREEZE_MARGIN_NS = (
 )
 # One executing plus one submitted Draft compute batch.
 DRAFT_COMPUTE_DEPTH = 2
-RING_RETIRED_LIMIT = 65536
 # Draft redesign D7b (issue #295): freeze the Draft process's warm heap.  A full
 # (generation-2) collection scans the whole heap with the scheduler loop stopped
 # (0.36-0.54 s at r56); ~0.93 M of its objects exist before serving starts
 # (imported code) and serving adds only ~10 k.
 
 
-# Provisional deadline for a §7.1 ring-record task; its Coordinator
-# confirmation copy carries the authoritative one.
 # READY entry fields the DRAIN loop reads (dt_ring_worker.cpp ReadyEntry).
 _READY_ROW_FIELDS = (
     "seq", "ring_id", "record_seq", "position", "req_handle", "req_gen", "round_id",
     "attempt", "seq_len", "token_count", "bonus_token", "landing_k", "landing_gen",
     "row_first", "token_at", "ready_ns",
 )
+# A §7.1 ring-record task whose destination never arrives fails at this
+# deadline (the Target's own round deadline answers it too).
 _RING_RECORD_TIMEOUT_NS = (
     int(os.environ.get("DT_RING_RECORD_TIMEOUT_S", "30")) * 1_000_000_000
 )
@@ -1019,15 +1013,6 @@ class FlashMTPDraftEngine:
     # Preserve the historical transport for partially constructed test and
     # diagnostic instances that intentionally bypass ``__init__``.
     candidate_transport = "mmap"
-    # Per-round Coordinator confirmation of ring rounds (design §8.2).  The
-    # class default is the legacy mode for instances that bypass
-    # ``__init__``; ``__init__`` reads ``DT_RING_CONFIRMATION`` through
-    # dt_protocol.  Confirmation-free (False), a ring round is born confirmed:
-    # it is never held, deduped or expired against a Coordinator copy, sends
-    # the Coordinator no result, and only a cross-host round sends a
-    # SourceReadDone (the INPUT_READY word is the same-host read proof).
-    _ring_confirmation = True
-
     def __init__(
         self,
         *,
@@ -1290,20 +1275,12 @@ class FlashMTPDraftEngine:
         # Attached ring source registrations: ring_id -> (ipc_handle, length).
         self._ring_source_registration: dict[int, tuple[bytes, int]] = {}
         self._ring_admission: deque[tuple[object, int, tuple[int, int]]] = deque()
-        self._ring_waiting: dict[str, object] = {}
         self._ring_task_decoder = None
         self._landing_slot_base = -1
         self._ring_landing = None
         self._landing_taken: list[int] = []
         # Landing frees waiting for the GPU work that last read the buffer.
         self._landing_free_pending: deque[tuple[int, torch.cuda.Event]] = deque()
-        # Ring copies that must never execute: cancelled/released before the
-        # copy arrived, or abandoned after its Coordinator copy timed out.
-        self._ring_abandoned: set[str] = set()
-        # Bounded record of dropped/expired ring rounds; their late
-        # Coordinator copies get no second result.
-        self._ring_retired: OrderedDict[str, bool] = OrderedDict()
-
         safe_id = re.sub(r"[^A-Za-z0-9_.-]", "_", instance_id)
         self._result_store = None
         if self.candidate_transport == "mmap":
@@ -1320,14 +1297,8 @@ class FlashMTPDraftEngine:
                 slot_bytes=max_batch_size * self._result_row_width * 4,
             )
         self._received_tasks = 0
-        # Tasks received directly from their Target before the Coordinator's
-        # confirming copy: transfer_id -> deadline_ns.  Their Coordinator-bound
-        # retirement and source-read messages are held until confirmation.
-        self._unconfirmed_direct: dict[str, int] = {}
-        self._held_direct_results: dict[str, object] = {}
-        self._held_direct_source_done: dict[str, list] = {}
         # §7.1 record waves whose candidate push waits for every task's
-        # Coordinator confirmation: (tasks, candidates, result_slot).
+        # ring destination: (tasks, candidates, result_slot).
         self._held_ring_pushes: list = []
         # §7.1 kernel-published records carry request-id hashes only; this
         # ledger maps them back.  Populated at bootstrap admission.
@@ -1337,18 +1308,9 @@ class FlashMTPDraftEngine:
         # Kernel-published record transfer -> (endpoint, request-table
         # position), for arena destination resolution from the ring region.
         self._ring_record_positions: dict = {}
-        self._ring_dest_region = os.environ.get("DT_RING_DEST_REGION", "1") == "1"
-        from dt_protocol import ring_confirmation_enabled
-
-        self._ring_confirmation = ring_confirmation_enabled()
-        if not self._ring_confirmation and not self._ring_dest_region:
-            # Confirmation-free, the region is a v2 row's only destination.
-            raise ValueError("DT_RING_CONFIRMATION=0 requires DT_RING_DEST_REGION=1")
         # Draft redesign D7: the READY-table consumer builds on D4 (no
         # confirmation) and has no path for its legacy mode.
         self._native_ingress = self._is_dflash
-        if self._native_ingress and self._ring_confirmation:
-            raise ValueError("native ingress requires DT_RING_CONFIRMATION=0")
         # Draft redesign D8: the send loop extends the publish worker, hands
         # its DONE wake to the control loop's wake word, and produces the
         # landing releases the native ingress consumes.
@@ -1421,13 +1383,6 @@ class FlashMTPDraftEngine:
         # D10: the same for the v2 scheduler's late-freeze holds.
         self._ready_late_ns = 0
         self._ready_late_since_ns = 0
-        # Held results released by confirmations, sent as one batch per turn.
-        self._confirmed_held_results: list = []
-        self._confirmed_held_sequence = 0
-        # Bounded window of accepted transfer ids: a direct copy that arrives
-        # after its Coordinator copy (even after retirement) must not re-run.
-        self._seen_transfers: set[str] = set()
-        self._seen_transfer_order: deque[str] = deque()
         self._capacity_sequence = 0
         self._client = None
         try:
@@ -2564,8 +2519,6 @@ class FlashMTPDraftEngine:
             )
             if rings:
                 self._loop_stage("poll_rings_head", self._poll_direct_rings)
-            if self._ring_confirmation:
-                self._loop_stage("flush_confirmed", self._flush_confirmed_results)
             if self._uses_direct_gpu_source:
                 self._loop_stage("poll_feature_batches", self._poll_feature_batches)
                 if self._stop:
@@ -2619,13 +2572,9 @@ class FlashMTPDraftEngine:
                 self._loop_stage("poll_candidate_pushes", self._poll_candidate_pushes)
             if rings:
                 self._loop_stage("poll_rings_tail", self._poll_direct_rings)
-            if self._held_ring_pushes and not self._ring_confirmation:
+            if self._held_ring_pushes:
                 self._loop_stage(
                     "resolve_held_pushes", self._resolve_held_ring_destinations
-                )
-            elif self._held_ring_pushes:
-                self._loop_stage(
-                    "retire_tombstoned", self._retire_tombstoned_ring_pushes
                 )
 
             if (
@@ -3129,19 +3078,6 @@ class FlashMTPDraftEngine:
         self._admit_ring_tasks()
         self._loop_stage_ns["rings_admit"] += time.monotonic_ns() - admit_started_ns
         self._collect_rid_evictions()
-        if self._ring_waiting:
-            now_ns = time.monotonic_ns()
-            for transfer_id, task in tuple(self._ring_waiting.items()):
-                if now_ns >= task.deadline_ns + UNCONFIRMED_DIRECT_GRACE_NS:
-                    # The worker may still be stalled on landing capacity: the
-                    # ring copy can still read the source and push, so this
-                    # result proves nothing; drop that copy when it arrives.
-                    del self._ring_waiting[transfer_id]
-                    self._received_tasks += 1  # Coordinator copy retires here
-                    self._ring_abandoned.add(transfer_id)
-                    error = TimeoutError("direct ring copy did not arrive in time")
-                    error.resources_quiescent = False
-                    self._publish_failures([(task, error)])
         landing_started_ns = time.monotonic_ns()
         pending_frees = self._landing_free_pending
         while pending_frees and pending_frees[0][1].query():
@@ -3228,18 +3164,11 @@ class FlashMTPDraftEngine:
         if transfer_id in self._pending_ids:
             raise ValueError("direct ring task is already known")
         self._validate_task(task)
-        abandoned = transfer_id in self._ring_abandoned
-        if abandoned or transfer_id in self._cancelled_ids:
-            self._drop_ring_task(task, entry, report=not abandoned)
+        if transfer_id in self._cancelled_ids:
+            self._drop_ring_task(task, entry)
             return
         received_ns = time.monotonic_ns()
         self._direct_tasks_by_transfer[transfer_id] = task
-        if self._ring_confirmation:
-            self._unconfirmed_direct[transfer_id] = task.deadline_ns
-            self._seen_transfers.add(transfer_id)
-            self._seen_transfer_order.append(transfer_id)
-            if len(self._seen_transfer_order) > 65536:
-                self._seen_transfers.discard(self._seen_transfer_order.popleft())
         self._pending_ids.add(transfer_id)
         self._ring_pending_ids.add(transfer_id)
         self._received_ns_by_transfer[transfer_id] = received_ns
@@ -3269,31 +3198,22 @@ class FlashMTPDraftEngine:
             has_pull=entry.has_pull,
             taken_ns=received_ns,
         )
-        waiting = self._ring_waiting.pop(transfer_id, None)
-        if waiting is not None:
-            self._confirm_direct_task(waiting)
 
-    def _drop_ring_task(self, task, entry, *, report: bool) -> None:
-        """Consume a ring copy that must not run (cancelled/released/abandoned).
+    def _drop_ring_task(self, task, entry) -> None:
+        """Consume a ring copy that must not run (cancelled/released).
 
         The worker already read its source.  Publish the authenticated
-        candidate tombstone so the Target can reuse the slot; ``report`` also
-        sends the Coordinator its CANCELLED result (an abandoned round already
-        got its failure).
+        candidate tombstone so the Target can reuse the slot.
         """
 
         transfer_id = task.transfer_id
-        self._ring_abandoned.discard(transfer_id)
-        waiting = self._ring_waiting.pop(transfer_id, None)
-        if waiting is not None:
-            self._received_tasks += 1  # its Coordinator copy retires here
         if entry.has_pull:
             # The worker placed it in a landing buffer: count it as released
             # (no staging reference) so try_free's placed/released match holds.
             # Native ingress: the caller releases the placement.
             if not self._native_ingress:
                 self._landing_taken[entry.landing_index] += 1
-            self._publish_ring_source_done(waiting or task)
+            self._publish_ring_source_done(task)
         transport = self._candidate_push_transport
         if transport is not None and task.candidate_destination is not None:
             push = transport.publish_cancelled([task])
@@ -3304,21 +3224,20 @@ class FlashMTPDraftEngine:
                     result_slot=None,
                     candidates=None,
                     cancelled=True,
-                    coordinator_result=report and self._ring_confirmation,
+                    # The Coordinator never knew this confirmation-free
+                    # round: no result is owed on push completion.
+                    coordinator_result=False,
                 )
             )
         self._cancelled_ids.discard(transfer_id)
         self._received_ns_by_transfer.pop(transfer_id, None)
-        if waiting is None and self._ring_confirmation:
-            # A later Coordinator copy is answered by this drop.
-            self._remember_ring_retired(transfer_id, failed=False)
         self._drain_deferred_persistent_release(task.draft_kv_handle)
         profile_emit(
             "draft_ring_drop",
             draft_instance=self.instance_id,
             transfer_id=transfer_id,
             ring_seq=entry.seq,
-            reported=report,
+            reported=True,
         )
 
     def _publish_ring_source_done(self, task) -> None:
@@ -3331,14 +3250,8 @@ class FlashMTPDraftEngine:
         SourceReadDone, at take (design §8.3 duty 1).
         """
 
-        if self._ring_confirmation or task.target_instance_id in self._remote_targets:
+        if task.target_instance_id in self._remote_targets:
             self._publish_source_done(task)
-
-    def _remember_ring_retired(self, transfer_id: str, *, failed: bool) -> None:
-        retired = self._ring_retired
-        retired[transfer_id] = failed
-        while len(retired) > RING_RETIRED_LIMIT:
-            retired.popitem(last=False)
 
     def _collect_rid_evictions(self) -> None:
         """Evict release-deferred rids once their owner rings caught up."""
@@ -3554,7 +3467,7 @@ class FlashMTPDraftEngine:
         if entry.nbytes // worker.row_bytes != int(task.feature_token_count):
             raise ValueError("direct ring pull row count mismatch")
         if task.transfer_id in self._cancelled_ids:
-            self._drop_ring_task(task, entry, report=True)
+            self._drop_ring_task(task, entry)
             return None
         # A cross-host round relays its read proof at take (design §8.3).
         self._publish_ring_source_done(task)
@@ -5040,8 +4953,6 @@ class FlashMTPDraftEngine:
 
         capacity_changed = False
         self._flush_source_done()
-        if getattr(self, "_unconfirmed_direct", None):
-            self._expire_unconfirmed_direct()
         capacity_changed = self._poll_migration_transfers() or capacity_changed
         for message in self._client.recv_nowait():
             if isinstance(message, DraftDispatchBatch):
@@ -5058,8 +4969,8 @@ class FlashMTPDraftEngine:
                     for transfer_id in message.transfer_ids
                     if transfer_id not in published_ids
                 )
-                # A §7.1 push held for confirmation of a now-cancelled wave is
-                # dropped here; releasable ones leave on the next confirm.
+                # A §7.1 push held for a now-cancelled wave's destination is
+                # dropped here; releasable ones leave on the next resolve.
                 self._release_held_ring_pushes()
                 capacity_changed = True
             elif isinstance(message, DraftRequestRelease):
@@ -5122,13 +5033,11 @@ class FlashMTPDraftEngine:
                     if item.task.draft_kv_handle == message.draft_kv_handle
                     and item.task.request_id == message.request_id
                 )
-                # Ring rounds: admitted copies hold the handle; waiting
-                # Coordinator copies make their ring copy drop on arrival.
+                # Ring rounds: admitted copies hold the handle.
                 self._cancelled_ids.update(
                     queued_task.transfer_id
                     for queued_task in (
-                        *(item[0] for item in getattr(self, "_ring_admission", ())),
-                        *getattr(self, "_ring_waiting", {}).values(),
+                        item[0] for item in getattr(self, "_ring_admission", ())
                     )
                     if queued_task.draft_kv_handle == message.draft_kv_handle
                     and queued_task.request_id == message.request_id
@@ -5209,215 +5118,6 @@ class FlashMTPDraftEngine:
             self._drop_cancelled_pending()
             self._publish_capacity()
 
-    @staticmethod
-    def _ring_record_task_matches(direct, task) -> bool:
-        """Identity/fence equality of a §7.1 record task and its confirmation."""
-
-        if (
-            direct.transfer_id != task.transfer_id
-            or direct.request_id != task.request_id
-            or direct.round_id != task.round_id
-            or direct.attempt != task.attempt
-            or direct.target_instance_id != task.target_instance_id
-            or direct.draft_kv_handle != task.draft_kv_handle
-            or direct.kind != task.kind
-            or direct.requires_proposal != task.requires_proposal
-            or direct.next_token_id != task.next_token_id
-            or direct.feature_token_offset != task.feature_token_offset
-            or direct.feature_token_count != task.feature_token_count
-            or direct.committed_kv_len != task.committed_kv_len
-            or direct.committed_token_ids != task.committed_token_ids
-            or direct.feature_token_ids != task.feature_token_ids
-        ):
-            return False
-        source, other = direct.source, task.source
-        if source is None or other is None:
-            return source is None and other is None
-        # A wave split across several records names each request's rows
-        # relative to its record's subrange (allocation_offset at the subrange
-        # start), while the Coordinator descriptor is slot-absolute; the
-        # absolute source range is the identity.
-        return (
-            source.source_slot_id == other.source_slot_id
-            and source.slot_generation == other.slot_generation
-            and source.nbytes == other.nbytes
-            and source.byte_offset + source.allocation_offset
-            == other.byte_offset + other.allocation_offset
-            and source.source_session_id == other.source_session_id
-            and source.pool_generation == other.pool_generation
-        )
-
-    def _confirm_direct_task(self, task) -> None:
-        """The Coordinator accepted a directly received task: release its holds."""
-        direct = self._direct_tasks_by_transfer.get(task.transfer_id)
-        if direct is not None and direct != task:
-            if not (
-                direct.direct_ring_seq
-                and self._ring_record_task_matches(direct, task)
-            ):
-                raise ValueError("Coordinator task differs from its direct dispatch")
-            # A §7.1 ring-record task lacks its scheduling metadata, and its
-            # destination was already latched at ring take; adopt the
-            # Coordinator copy for both.
-            self._direct_tasks_by_transfer[task.transfer_id] = task
-        self._unconfirmed_direct.pop(task.transfer_id, None)
-        self._ring_record_positions.pop(task.transfer_id, None)
-        self._received_tasks += 1
-        self._release_held_ring_pushes()
-        for message in self._held_direct_source_done.pop(task.transfer_id, ()):
-            self._queue_source_done(message)
-        held = self._held_direct_results.pop(task.transfer_id, None)
-        if held is not None:
-            self._confirmed_held_results.append(held)
-
-    def _flush_confirmed_results(self) -> None:
-        """Send the results released by Coordinator confirmations as one batch.
-
-        A ring round usually completes before its Coordinator copy arrives, so
-        its result is held per entry.  Sending each one on confirmation
-        multiplied result, ACK and Target routing traffic by the batch size and
-        saturated the Coordinator under load.
-        """
-        held = getattr(self, "_confirmed_held_results", None)
-        if not held:
-            return
-        self._confirmed_held_results = []
-        from msgspec.structs import replace
-
-        groups: dict[tuple[str, str], list] = {}
-        for message in held:
-            key = (message.instance_session_id, message.coordinator_session_id)
-            groups.setdefault(key, []).append(message)
-        for (instance_session_id, _), messages in groups.items():
-            self._confirmed_held_sequence += 1
-            self._send_result(
-                replace(
-                    messages[0],
-                    batch_id=(
-                        f"{self.instance_id}:held:{instance_session_id}:"
-                        f"{self._confirmed_held_sequence}"
-                    ),
-                    entries=tuple(entry for m in messages for entry in m.entries),
-                    sent_ns=min(m.sent_ns for m in messages),
-                )
-            )
-
-    def _expire_unconfirmed_direct(self) -> None:
-        """Fail never-confirmed direct work after its deadline.
-
-        A held result must not outlive its ring task: without the Coordinator
-        confirmation the Target can never apply it, so abandoning the task
-        owes the owning Target an authenticated terminal outcome.  Publish the
-        same failure the ring path already sends for a retired-then-dispatched
-        task.  Where the Coordinator never accepted its copy this failure is
-        stale there, and the Target's own round deadline retires the round.
-
-        A row of a §7.1 held candidate push has no result yet and never will
-        once its record deadline passed with neither the ring destination
-        nor the Coordinator confirmation arriving (its ring generation may
-        already be gone).  Retire it as cancelled so the held push cannot
-        outlive the ring data it waits on; the release path retires the
-        identity.  A genuinely live row is later answered by the Target's own
-        round deadline, and a late Coordinator copy is dropped as a duplicate
-        by the seen-set.
-        """
-
-        if not self._unconfirmed_direct:
-            return
-        now_ns = time.monotonic_ns()
-        if now_ns < getattr(self, "_next_unconfirmed_expiry_ns", 0):
-            # Deadlines are task creation time plus a fixed timeout, so
-            # nothing admitted after the last empty scan can expire earlier
-            # than the cached minimum; skip the walk until then (#150).
-            return
-        held_push_ids = {
-            task.transfer_id
-            for tasks, _candidates, _slot in getattr(self, "_held_ring_pushes", ())
-            for task in tasks
-        }
-        expired_held_push = False
-        expired_any = False
-        for transfer_id, deadline_ns in tuple(self._unconfirmed_direct.items()):
-            if now_ns < deadline_ns + UNCONFIRMED_DIRECT_GRACE_NS:
-                continue
-            expired_any = True
-            if transfer_id in held_push_ids:
-                self._unconfirmed_direct.pop(transfer_id)
-                self._held_direct_source_done.pop(transfer_id, None)
-                self._cancelled_ids.add(transfer_id)
-                expired_held_push = True
-                continue
-            if transfer_id not in self._held_direct_results:
-                continue
-            self._unconfirmed_direct.pop(transfer_id)
-            self._held_direct_results.pop(transfer_id)
-            self._held_direct_source_done.pop(transfer_id, None)
-            self._pending_ids.discard(transfer_id)
-            getattr(self, "_ring_pending_ids", set()).discard(transfer_id)
-            task = self._direct_tasks_by_transfer.pop(transfer_id, None)
-            self._ring_record_positions.pop(transfer_id, None)
-            destination = getattr(task, "candidate_destination", None)
-            if (
-                task is not None
-                and destination is not None
-                and self._candidate_push_transport is not None
-                and destination.target_instance_id
-                in getattr(self, "_remote_targets", ())
-            ):
-                # The Coordinator never accepted this round, so neither a
-                # SourceReadDone nor the failure below can reach the owning
-                # Target through it: the router drops both as stale for an
-                # unknown transfer.  Publish the authenticated candidate
-                # tombstone over the RDMA push leg instead; the Target's
-                # arena validates it against the destination's generation
-                # and nonce, and the controller retires the round's source
-                # lease from it — an explicit read proof that needs no
-                # Coordinator confirmation.
-                push = self._candidate_push_transport.publish_cancelled([task])
-                self._pending_candidate_pushes.append(
-                    PendingCandidatePush(
-                        push=push,
-                        tasks=[task],
-                        result_slot=None,
-                        candidates=None,
-                        cancelled=True,
-                        # The failure publication below already reports the
-                        # round; the Coordinator never knew this transfer.
-                        coordinator_result=False,
-                    )
-                )
-            logger.warning(
-                "dropping direct Draft task never confirmed by Coordinator: %s",
-                transfer_id,
-            )
-            if task is not None:
-                self._publish_failures(
-                    [
-                        (
-                            task,
-                            TimeoutError(
-                                "direct Draft task never confirmed by Coordinator"
-                            ),
-                        )
-                    ]
-                )
-            if hasattr(self, "_ring_retired"):
-                # The drop just reported this transfer; a later Coordinator
-                # copy must not publish a duplicate failure.
-                self._remember_ring_retired(transfer_id, failed=False)
-        if expired_any:
-            # An expiry fired (or an entry was skipped as not yet
-            # result-bearing): rescan on the next poll; neighbours may be
-            # near due.
-            self._next_unconfirmed_expiry_ns = 0
-        else:
-            pending = [deadline_ns for deadline_ns in self._unconfirmed_direct.values()]
-            self._next_unconfirmed_expiry_ns = (
-                min(pending) + UNCONFIRMED_DIRECT_GRACE_NS if pending else 0
-            )
-        if expired_held_push:
-            self._release_held_ring_pushes()
-
     def _accept_dispatch(self, message) -> bool:
         received_ns = time.monotonic_ns()
         accepted = False
@@ -5464,25 +5164,14 @@ class FlashMTPDraftEngine:
                     draft_instance_id=self.instance_id,
                     draft_session_id=self._client.instance_session_id,
                 )
-        unconfirmed = getattr(self, "_unconfirmed_direct", None)
-        if unconfirmed is None:
-            unconfirmed = self._unconfirmed_direct = {}
-        # The seen window dedups a ring round's two deliveries; confirmation-free
-        # there is only the ring one.
-        seen = (
-            getattr(self, "_seen_transfers", None) if self._ring_confirmation else None
-        )
         # Gated-queue depth for the capacity check below: only non-ring
-        # identities count.  Direct-ring rounds — copies waiting for their
-        # ring data, admitted or held rounds — are dispatched by the
-        # Coordinator without the capacity gate (the Target pipelines rounds
-        # per request, so a ring confirmation must be accepted in order and
-        # can never be back-pressured) and are bounded by owned KV and by
-        # execution admission, not by the Coordinator queue this check
-        # protects.  None of the counted collections changes while this
-        # message is processed (only self._pending does, one appended
-        # non-ring entry per accepted task below), so compute the count once
-        # instead of per entry.
+        # identities count.  Direct-ring rounds — admitted or held rounds —
+        # arrive over the ring, not the Coordinator queue this check
+        # protects, and are bounded by owned KV and by execution admission.
+        # None of the counted collections changes while this message is
+        # processed (only self._pending does, one appended non-ring entry
+        # per accepted task below), so compute the count once instead of per
+        # entry.
         ring_ids = getattr(self, "_ring_pending_ids", None) or frozenset()
         held_gated = sum(
             1 for pending in self._pending if pending.transfer_id not in ring_ids
@@ -5511,45 +5200,13 @@ class FlashMTPDraftEngine:
                 )
         for task in message.entries:
             if task.transfer_id in self._pending_ids:
-                if task.transfer_id in unconfirmed:
-                    self._confirm_direct_task(task)
-                    accepted = True
                 continue
             if getattr(task, "direct_ring_seq", 0):
-                if not self._ring_confirmation:
-                    # The Coordinator absorbs ring copies (design §8.2): one
-                    # here means the processes of this launch disagree on
-                    # the mode.
-                    raise ValueError(
-                        "Coordinator forwarded a ring round to a "
-                        "confirmation-free Draft"
-                    )
-                # The ring copy (and its hidden pull) is authoritative for
-                # execution; wait for it and confirm then.  Never pull again:
-                # the Target may already have retired the source on the ring
-                # worker's completion proof.
-                retired = getattr(self, "_ring_retired", {}).pop(task.transfer_id, None)
-                if retired is not None:
-                    # Received and retired at once: the Coordinator dispatched it.
-                    self._received_tasks += 1
-                    if retired:
-                        # Its ring copy ran and was retired unconfirmed.
-                        self._publish_failures(
-                            [(task, TimeoutError("ring task retired before confirmation"))]
-                        )
-                    # Otherwise the drop already reported this transfer.
-                    accepted = True
-                    continue
-                if seen is not None and task.transfer_id in seen:
-                    # Duplicate delivery of a copy already confirmed.
-                    accepted = True
-                    continue
-                waiting = self._ring_waiting
-                if task.transfer_id in waiting and waiting[task.transfer_id] != task:
-                    raise ValueError("Coordinator ring task changed while waiting")
-                waiting[task.transfer_id] = task
-                accepted = True
-                continue
+                # The Coordinator absorbs ring copies (design §8.2) and never
+                # forwards one; receiving one is a protocol violation.
+                raise ValueError(
+                    "Coordinator forwarded a ring round it must absorb"
+                )
             if held_gated >= self.max_pending_tasks:
                 raise RuntimeError(
                     "Coordinator exceeded advertised Draft queue capacity"
@@ -5569,11 +5226,6 @@ class FlashMTPDraftEngine:
             if task.candidate_destination is not None:
                 self._direct_tasks_by_transfer[task.transfer_id] = task
             self._received_tasks += 1
-            if seen is not None:
-                seen.add(task.transfer_id)
-                self._seen_transfer_order.append(task.transfer_id)
-                if len(self._seen_transfer_order) > 65536:
-                    seen.discard(self._seen_transfer_order.popleft())
             self._pending_ids.add(task.transfer_id)
             self._received_ns_by_transfer[task.transfer_id] = received_ns
             accepted = True
@@ -11064,48 +10716,6 @@ class FlashMTPDraftEngine:
             held_waves=len(self._held_ring_pushes),
         )
 
-    def _retire_tombstoned_ring_pushes(self) -> None:
-        """Retire held ring-push rows whose ring destination is a tombstone.
-
-        The Target's cleanup writes one (slot, generation, nonce) triple per
-        record row into the ring's destination region about one scheduler
-        iteration after the record itself.  A row that ended in its wave gets
-        a zero triple, and no Coordinator confirmation copy will ever exist
-        for it (the Coordinator only routes cancellations for tasks it
-        dispatched).  Reading the tombstone through the same ring the record
-        came through is the only way for the Draft to learn that cancellation;
-        without it the wave's held push would wait for the confirmation
-        forever and stall every other row of the wave.
-        """
-
-        changed = False
-        for tasks, _push_candidates, _result_slot in self._held_ring_pushes:
-            for task in tasks:
-                if (
-                    task.transfer_id in self._cancelled_ids
-                    or task.transfer_id not in self._unconfirmed_direct
-                    or task.candidate_destination is not None
-                    or not task.direct_ring_seq
-                ):
-                    continue
-                location = self._ring_record_positions.get(task.transfer_id)
-                if location is None:
-                    continue
-                endpoint, position = location
-                resolved = endpoint.destination(task.direct_ring_seq, position)
-                if resolved is None:
-                    # Not written yet (stale or a mid-rewrite lap).
-                    continue
-                slot_id, generation, nonce, _data_off, _meta_off = resolved
-                if (slot_id, generation, nonce) != (0, 0, 0):
-                    # A live row: its destination arrives here or with the
-                    # Coordinator copy; nothing to retire.
-                    continue
-                self._cancelled_ids.add(task.transfer_id)
-                changed = True
-        if changed:
-            self._release_held_ring_pushes()
-
     def _resolve_held_ring_destinations(self) -> None:
         """Re-read the destination region for the rows of held wave pushes.
 
@@ -11162,7 +10772,7 @@ class FlashMTPDraftEngine:
             self._release_held_ring_pushes()
 
     def _release_held_ring_pushes(self) -> None:
-        """Submit or drop §7.1 wave pushes held for Coordinator confirmation."""
+        """Submit or drop §7.1 wave pushes held for their ring destinations."""
 
         held = getattr(self, "_held_ring_pushes", None)
         if not held:
@@ -11179,17 +10789,14 @@ class FlashMTPDraftEngine:
             ]
             live_tasks = [tasks[index] for index in live_indices]
             if live_tasks and any(
-                task.transfer_id in self._unconfirmed_direct
-                if self._ring_confirmation
-                else self._direct_tasks_by_transfer.get(
+                self._direct_tasks_by_transfer.get(
                     task.transfer_id, task
                 ).candidate_destination
                 is None
                 for task in live_tasks
             ):
-                # Still waiting on a confirmation (confirmation-free: on a
-                # destination); nothing leaves the hold, so no cancelled
-                # identity is retired yet either.
+                # Still waiting on a destination; nothing leaves the hold,
+                # so no cancelled identity is retired yet either.
                 remaining.append((tasks, push_candidates, result_slot))
                 continue
             for task in tasks:
@@ -11202,11 +10809,11 @@ class FlashMTPDraftEngine:
                 if result_slot is not None:
                     self._free_result_slots.append(result_slot)
                 continue
-            # Push the adopted Coordinator copies: they carry the candidate
-            # destinations the provisional record tasks lacked.  Gather the
-            # live rows on the push stream itself so the push copy is
-            # stream-ordered after the gather; the rows are long past their
-            # producing proposal since the hold released on confirmation.
+            # Push the adopted tasks: they carry the candidate destinations
+            # the provisional record tasks lacked.  Gather the live rows on
+            # the push stream itself so the push copy is stream-ordered
+            # after the gather; the rows are long past their producing
+            # proposal since the hold released.
             push_candidates.record_stream(transport.push_stream)
             with torch.cuda.stream(transport.push_stream):
                 rows = _select_candidate_rows(
@@ -11227,8 +10834,7 @@ class FlashMTPDraftEngine:
         ``resolved`` is the (slot_id, generation, nonce, data_offset,
         metadata_offset) the destination region returned for the task's ring
         seq and position.  The Target CPU-writes the triple when its cleanup
-        lands the arena reservation — long before the Coordinator
-        confirmation copy.
+        lands the arena reservation.
         """
 
         from dt_protocol import CandidateDestinationRef
@@ -11276,8 +10882,6 @@ class FlashMTPDraftEngine:
         generation is no longer observable (wrapped).
         """
 
-        if not self._ring_dest_region:
-            return None
         location = self._ring_record_positions.get(task.transfer_id)
         if location is None:
             return None
@@ -11320,11 +10924,11 @@ class FlashMTPDraftEngine:
             if not isinstance(candidates, torch.Tensor):
                 raise TypeError("direct candidate return requires GPU tensor rows")
             push_candidates = candidates.contiguous()
-            # §7.1 record tasks adopt their Coordinator copy (destination,
-            # scheduling metadata) at confirmation; hold the wave's whole
-            # push while any of its tasks is still unconfirmed.  The
-            # destination itself arrives earlier through the ring's
-            # destination region.
+            # §7.1 record tasks lack their destination until the Target's
+            # cleanup lands the arena reservation; hold the wave's whole
+            # push while any of its tasks is still unresolved.  The
+            # destination itself arrives through the ring's destination
+            # region.
             tasks = [
                 self._direct_tasks_by_transfer.get(task.transfer_id, task)
                 for task in tasks
@@ -11355,15 +10959,6 @@ class FlashMTPDraftEngine:
                     self._profile_ring_push_held(tasks, "region_missing")
                     return
                 tasks = resolved
-            if any(
-                task.candidate_destination is None
-                and task.direct_ring_seq
-                and task.transfer_id in self._unconfirmed_direct
-                for task in tasks
-            ):
-                self._held_ring_pushes.append((tasks, push_candidates, slot_id))
-                self._profile_ring_push_held(tasks, "unconfirmed")
-                return
             self._submit_candidate_push(tasks, push_candidates, result_slot=slot_id)
             return
         if not isinstance(candidates, bytes):
@@ -11615,9 +11210,9 @@ class FlashMTPDraftEngine:
         ):
             if any(item.task.transfer_id == transfer_id for item in owner.pending):
                 return True
-        if not self._ring_confirmation and any(
+        if any(
             task.transfer_id == transfer_id
-            for tasks, _candidates, _slot in self._held_ring_pushes
+            for tasks, _candidates, _slot in getattr(self, "_held_ring_pushes", ())
             for task in tasks
         ):
             # A held wave owns its rows until its release retires them; a
@@ -11782,9 +11377,9 @@ class FlashMTPDraftEngine:
         if task.k != self.profile.draft_k:
             raise ValueError("Draft task k mismatch")
         destination = task.candidate_destination
-        # A §7.1 ring-record task runs before its Coordinator confirmation
-        # copy arrives; that copy carries the destination and the remaining
-        # IPC fence fields.
+        # A §7.1 ring-record task runs before its destination arrives
+        # through the ring's destination region; the region carries the
+        # destination and the remaining IPC fence fields.
         record_unconfirmed = bool(
             task.direct_ring_seq and destination is None and task.requires_proposal
         )
@@ -11974,34 +11569,25 @@ class FlashMTPDraftEngine:
         """Retire a cancelled transfer identity and all of its direct holds.
 
         None of the direct-dispatch bookkeeping can be cleaned later for a
-        cancelled identity: it has no Coordinator confirmation task, and the
-        unconfirmed-direct timeout retires it without the held-result
-        machinery.  Leaving any entry live leaks it per finished row, and
-        unconfirmed entries are subtracted from the Coordinator
-        queue-capacity bound, so the leak progressively weakens admission
-        enforcement.
+        cancelled identity: it has no Coordinator confirmation task.
+        Leaving any entry live leaks it per finished row and progressively
+        weakens admission enforcement.
         """
 
         ring_pending = getattr(self, "_ring_pending_ids", set())
         if getattr(task, "candidate_destination", None) is None or (
             # Confirmation-free, no cancel result is relayed or ACKed for a
             # ring round, and a drop path need not have queued a cancel push.
-            not self._ring_confirmation and task.transfer_id in ring_pending
+            task.transfer_id in ring_pending
         ):
             self._pending_ids.discard(task.transfer_id)
             ring_pending.discard(task.transfer_id)
         self._cancelled_ids.discard(task.transfer_id)
         self._received_ns_by_transfer.pop(task.transfer_id, None)
         getattr(self, "_ring_record_positions", {}).pop(task.transfer_id, None)
-        for book in (
-            "_unconfirmed_direct",
-            "_direct_tasks_by_transfer",
-            "_held_direct_source_done",
-            "_held_direct_results",
-        ):
-            state = getattr(self, book, None)
-            if state is not None:
-                state.pop(task.transfer_id, None)
+        direct = getattr(self, "_direct_tasks_by_transfer", None)
+        if direct is not None:
+            direct.pop(task.transfer_id, None)
 
     def _release_result(self, published: PublishedResult) -> None:
         if self._published_by_batch.pop(published.batch_id, None) is None:
@@ -12142,30 +11728,18 @@ class FlashMTPDraftEngine:
         # INPUT_READY, compute, and pending return; its publication path
         # retires this identity exactly once.
         ring_pending = getattr(self, "_ring_pending_ids", set())
-        if self._ring_confirmation:
-            unconfirmed = getattr(self, "_unconfirmed_direct", None) or {}
-            # Coordinator copies waiting for their ring copy are not yet
-            # received: the Coordinator already counts them as in flight.
-            pending_tasks = len(self._pending_ids) - sum(
-                transfer_id in self._pending_ids for transfer_id in unconfirmed
-            )
-            pending_work = pending_tasks + active_transfers
-            ring_pending_tasks = len(ring_pending) - sum(
-                transfer_id in ring_pending for transfer_id in unconfirmed
-            )
-        else:
-            # Design §8.3: ring rounds never pass through the Coordinator, so
-            # the cumulative pair (received_tasks, pending_tasks) counts
-            # relayed rounds only, while pending_work, the Coordinator's
-            # admission signal, counts every held row: READY, in flight and
-            # awaiting its push, plus the relayed queue.
-            pending_tasks = sum(
-                transfer_id not in ring_pending for transfer_id in self._pending_ids
-            )
-            # Native ingress: READY-table rows get an identity only at freeze.
-            ready_rows = len(self._ready_pending)
-            pending_work = len(self._pending_ids) + active_transfers + ready_rows
-            ring_pending_tasks = len(ring_pending) + ready_rows
+        # Design §8.3: ring rounds never pass through the Coordinator, so
+        # the cumulative pair (received_tasks, pending_tasks) counts
+        # relayed rounds only, while pending_work, the Coordinator's
+        # admission signal, counts every held row: READY, in flight and
+        # awaiting its push, plus the relayed queue.
+        pending_tasks = sum(
+            transfer_id not in ring_pending for transfer_id in self._pending_ids
+        )
+        # Native ingress: READY-table rows get an identity only at freeze.
+        ready_rows = len(self._ready_pending)
+        pending_work = len(self._pending_ids) + active_transfers + ready_rows
+        ring_pending_tasks = len(ring_pending) + ready_rows
         self._capacity_sequence += 1
         update = DraftCapacityUpdate(
             protocol_version=PROTOCOL_VERSION,
@@ -12269,7 +11843,7 @@ class FlashMTPDraftEngine:
         )
 
     def _send_result(self, message) -> None:
-        ring = self._ring_pending_ids if not self._ring_confirmation else ()
+        ring = self._ring_pending_ids
         if ring and any(entry.transfer_id in ring for entry in message.entries):
             # Confirmation-free, the Coordinator never dispatched a ring round
             # and would drop its result as stale (design §8.2): the candidate
@@ -12291,27 +11865,6 @@ class FlashMTPDraftEngine:
             if not relayed:
                 return
             message = replace(message, entries=relayed)
-        unconfirmed = getattr(self, "_unconfirmed_direct", None)
-        if unconfirmed and any(
-            entry.transfer_id in unconfirmed for entry in message.entries
-        ):
-            from msgspec.structs import replace
-
-            if getattr(message, "buffer", None) is not None:
-                raise RuntimeError("direct Draft dispatch requires bufferless results")
-            confirmed = tuple(
-                entry for entry in message.entries if entry.transfer_id not in unconfirmed
-            )
-            for entry in message.entries:
-                if entry.transfer_id in unconfirmed:
-                    self._held_direct_results[entry.transfer_id] = replace(
-                        message,
-                        batch_id=f"{message.batch_id}:held:{entry.transfer_id}",
-                        entries=(entry,),
-                    )
-            if not confirmed:
-                return
-            message = replace(message, entries=confirmed)
         self._delivery_outbox.add("result", message.batch_id, message)
         self._flush_reliable_outbox()
 
@@ -12324,11 +11877,6 @@ class FlashMTPDraftEngine:
             SourceReadDoneBatch,
         )
 
-        if getattr(self, "_stop", False):
-            # Shutdown drains flush only the outbox; carry confirmed results.
-            # While serving, the loop flushes them once per turn so that one
-            # turn's confirmations share a batch.
-            self._flush_confirmed_results()
         now_ns = time.monotonic_ns()
         for operation, message_id, message in self._delivery_outbox.due(now_ns=now_ns):
             if operation == "result":
@@ -12386,12 +11934,6 @@ class FlashMTPDraftEngine:
             instance_session_id=self._client.instance_session_id,
             coordinator_session_id=self._client.coordinator_session_id,
         )
-        unconfirmed = getattr(self, "_unconfirmed_direct", None)
-        if unconfirmed and task.transfer_id in unconfirmed:
-            self._held_direct_source_done.setdefault(task.transfer_id, []).append(
-                message
-            )
-            return
         self._queue_source_done(message)
 
     def _queue_source_done(self, message) -> None:

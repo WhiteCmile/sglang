@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import msgspec
 import numpy as np
 import torch
+from dt_client import TargetRoundLedger
 
 import sglang.srt.speculative.dt_target as target
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -117,7 +118,9 @@ def make_controller():
     c.is_persistent = True
     c.candidate_transport = "cuda-ipc"
     c._direct_ring = True
-    c._ledger = object()
+    c._ledger = TargetRoundLedger(target_instance_id="target")
+    c._held_ring_copies = {}
+    c._held_ring_copy_requests = {}
     c._feature_source_pool = SimpleNamespace(
         _buffer=SimpleNamespace(allocation_offset=1 << 20),
         _slot_nbytes=6,
@@ -404,7 +407,6 @@ def _setup_cleanup_doubles(c):
     c._feature_source_pool.source_session_id = "session"
     c._feature_source_pool.pool_generation = "pool"
     c._source_slot_by_transfer = {}
-    c._ring_publish_transfers = set()
     c._ring_unproven = {}
     c._lease_marks = []
     c._direct_sent = set()
@@ -412,13 +414,23 @@ def _setup_cleanup_doubles(c):
 
     class Task(msgspec.Struct):
         transfer_id: str
+        request_id: str = ""
+        target_instance_id: str = "target"
+        kind: object = None
+        source: object = None
         direct_ring_seq: int = 0
         candidate_destination: object = None
 
     made = []
-    c._make_task = lambda **kwargs: Task(transfer_id=kwargs["transfer_id"])
-    c._queue_task_batch = lambda tasks: made.extend(tasks)
-    c._flush_pending_send = lambda: None
+
+    def make_task(**kwargs):
+        task = Task(
+            transfer_id=kwargs["transfer_id"], request_id=kwargs["req"].rid
+        )
+        made.append(task)
+        return task
+
+    c._make_task = make_task
     return published, made
 
 
@@ -451,8 +463,10 @@ def test_cleanup_reserves_destinations_and_cancels():
     assert "target:a:1:5" not in c._cancelled_transfers
     assert len(made) == 1
     assert made[0].transfer_id == "target:b:1:7"
-    assert made[0].direct_ring_seq == 41
-    assert made[0].candidate_destination.slot_id == 1
+    held = c._held_ring_copies["b"]
+    assert held.transfer_id == "target:b:1:7"
+    assert held.direct_ring_seq == 41
+    assert held.candidate_destination.slot_id == 1
     assert len(published) == 1
     assert not c._ring_publish_pending
 
@@ -506,7 +520,7 @@ def test_cleanup_defers_when_arena_is_full():
     assert c._ring_publish_backpressure == set()
     # The retry reserves both rows from the snapshot (the first call's
     # partial reservation stayed recorded on the double even though it was
-    # cancelled) and builds the Coordinator confirmation copies as usual.
+    # cancelled) and builds the catch-up copies as usual.
     assert arena.reserved[-2:] == ["target:a:1:5", "target:b:1:7"]
     assert len(made) == 2
     # Generation ownership: the destination slot now shows the newer lap, so
@@ -568,86 +582,6 @@ def test_cleanup_quarantines_wave_when_writer_gone():
     assert not c._ring_publish_pending
 
 
-def test_tombstoned_ring_push_row_is_retired_draft_side():
-    """A row ending in a launch-published wave gets a zero destination triple
-    from the Target's cleanup, and no Coordinator confirmation copy can ever
-    route for it (the Coordinator only routes cancellations for tasks it
-    dispatched).  The Draft must retire the row from the ring tombstone, or
-    the wave's held candidate push waits forever (the issue-39 warmup wedge).
-    The real release path runs (no mocks) so the test proves the terminal
-    bookkeeping, not the scanner's own bookkeeping.
-    """
-    import sglang.srt.speculative.dt_draft_engine as draft_mod
-
-    tids = ("target:t:live:1:0", "target:t:zombie:1:0", "target:t:pending:1:0")
-    engine = object.__new__(draft_mod.FlashMTPDraftEngine)
-    engine._cancelled_ids = set()
-    engine._unconfirmed_direct = {tid: 1 for tid in tids}
-    engine._direct_tasks_by_transfer = {
-        tid: SimpleNamespace(
-            transfer_id=tid, candidate_destination=None, direct_ring_seq=7
-        )
-        for tid in tids
-    }
-    engine._held_direct_source_done = {tid: ["held-source-done"] for tid in tids}
-    engine._held_direct_results = {tid: "held-result" for tid in tids}
-    engine._pending_ids = set(tids)
-    engine._ring_pending_ids = set(tids)
-    engine._received_ns_by_transfer = {tid: 1 for tid in tids}
-    live_endpoint = SimpleNamespace(
-        destination=lambda seq, position: (4, 9, 123, 4096, 2048)
-    )
-    dead_endpoint = SimpleNamespace(destination=lambda seq, position: (0, 0, 0, 0, 0))
-    stale_endpoint = SimpleNamespace(destination=lambda seq, position: None)
-    engine._ring_record_positions = {
-        "target:t:live:1:0": (live_endpoint, 0),
-        "target:t:zombie:1:0": (dead_endpoint, 1),
-        "target:t:pending:1:0": (stale_endpoint, 2),
-    }
-    engine._held_ring_pushes = [
-        (list(engine._direct_tasks_by_transfer.values()), b"candidates", 3)
-    ]
-    engine._candidate_push_transport = SimpleNamespace()
-    engine._free_result_slots = []
-
-    engine._retire_tombstoned_ring_pushes()
-
-    # The zombie row is marked cancelled; its identity retires when the hold
-    # releases (the wave's live rows are still awaiting confirmation), so the
-    # wave stays held and the live rows' bookkeeping is untouched.
-    zombie = "target:t:zombie:1:0"
-    assert zombie in engine._cancelled_ids
-    for tid in ("target:t:live:1:0", "target:t:pending:1:0"):
-        assert tid in engine._unconfirmed_direct
-        assert tid in engine._direct_tasks_by_transfer
-    assert len(engine._held_ring_pushes) == 1
-    assert engine._free_result_slots == []
-
-    # A second scan is idempotent: nothing is retired twice, the wave stays
-    # held while any row is still unconfirmed.
-    engine._retire_tombstoned_ring_pushes()
-    assert len(engine._held_ring_pushes) == 1
-    assert "target:t:live:1:0" in engine._unconfirmed_direct
-
-    # Tombstone the remaining rows too: the hold releases and every row must
-    # reach its terminal state through the real release path — cancelled
-    # identity, no unconfirmed/direct/source-done/held-result bookkeeping, no
-    # record position — and the result slot is freed.  A leak here would
-    # accumulate per finished row and weaken the Coordinator queue-capacity
-    # bound.
-    engine._ring_record_positions["target:t:live:1:0"] = (dead_endpoint, 0)
-    engine._ring_record_positions["target:t:pending:1:0"] = (dead_endpoint, 2)
-    engine._retire_tombstoned_ring_pushes()
-    assert engine._held_ring_pushes == []
-    assert engine._free_result_slots == [3]
-    assert not engine._unconfirmed_direct
-    assert not engine._direct_tasks_by_transfer
-    assert not engine._held_direct_source_done
-    assert not engine._held_direct_results
-    assert not engine._cancelled_ids
-    assert not engine._ring_record_positions
-
-
 def test_cleanup_writes_zero_destinations_for_all_cancelled_wave():
     """An all-cancelled wave still gets its destination region written (zero
     triples).  Without it the region stays stale and the Draft cannot retire
@@ -671,63 +605,3 @@ def test_cleanup_writes_zero_destinations_for_all_cancelled_wave():
     assert seq == 41
     assert len(entries) == 2
     assert all(entry == (0, 0, 0) for entry in entries)
-
-
-def test_held_ring_push_expires_after_record_deadline():
-    """A held ring push row whose ring destination or tombstone never became
-    observable — the ring may have wrapped long ago — must not hold its wave
-    forever.  Past the record deadline it retires as cancelled, like a
-    tombstone row; the wave holds only while genuinely unconfirmed rows
-    remain."""
-
-    import sglang.srt.speculative.dt_draft_engine as draft_mod
-
-    future = __import__("time").monotonic_ns() + 60 * 10**9
-    tids = ("target:t:live:1:0", "target:t:zombie:1:0")
-    engine = object.__new__(draft_mod.FlashMTPDraftEngine)
-    engine._cancelled_ids = set()
-    engine._unconfirmed_direct = {tids[0]: future, tids[1]: 0}
-    engine._direct_tasks_by_transfer = {
-        tid: SimpleNamespace(
-            transfer_id=tid, candidate_destination=None, direct_ring_seq=7
-        )
-        for tid in tids
-    }
-    engine._held_direct_source_done = {tid: ["held-source-done"] for tid in tids}
-    engine._held_direct_results = {}
-    engine._pending_ids = set(tids)
-    engine._ring_pending_ids = set(tids)
-    engine._received_ns_by_transfer = {tid: 1 for tid in tids}
-    unresolved_endpoint = SimpleNamespace(destination=lambda seq, position: None)
-    engine._ring_record_positions = {
-        tid: (unresolved_endpoint, index) for index, tid in enumerate(tids)
-    }
-    engine._held_ring_pushes = [
-        (list(engine._direct_tasks_by_transfer.values()), b"candidates", 3)
-    ]
-    engine._candidate_push_transport = SimpleNamespace()
-    engine._free_result_slots = []
-
-    # Only the zombie is past its deadline: it retires as cancelled, the live
-    # row keeps the wave held with its bookkeeping untouched.
-    engine._expire_unconfirmed_direct()
-    assert tids[1] in engine._cancelled_ids
-    assert tids[1] not in engine._unconfirmed_direct
-    assert tids[1] not in engine._held_direct_source_done
-    assert tids[0] in engine._unconfirmed_direct
-    assert engine._held_direct_source_done[tids[0]] == ["held-source-done"]
-    assert len(engine._held_ring_pushes) == 1
-    assert engine._free_result_slots == []
-
-    # Past the live row's deadline too: the hold releases through the real
-    # path — cancelled identities retired, result slot freed, no ledgers.
-    engine._unconfirmed_direct[tids[0]] = 0
-    engine._expire_unconfirmed_direct()
-    assert engine._held_ring_pushes == []
-    assert engine._free_result_slots == [3]
-    assert not engine._unconfirmed_direct
-    assert not engine._direct_tasks_by_transfer
-    assert not engine._held_direct_source_done
-    assert not engine._cancelled_ids
-    assert not engine._ring_record_positions
-

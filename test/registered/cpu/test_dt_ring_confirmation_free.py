@@ -1,7 +1,7 @@
-"""CPU contracts of the Draft's confirmation-free mode (DT_RING_CONFIRMATION=0).
+"""CPU contracts of the Draft's confirmation-free ring flow (design §11 D11).
 
-The per-PR GPU gate runs the default mode, so these pin the two flag-on
-contracts nothing else checks before the default flips (design §11 D11):
+The per-PR GPU gate runs this only mode, so these pin the two contracts
+nothing else checks:
 
 - a held v2 wave push is released by re-reading the ring destination region,
   never by a Coordinator copy (design §7.3);
@@ -49,9 +49,7 @@ def _task(transfer_id, deadline_ns):
 
 def _engine():
     engine = object.__new__(draft_mod.FlashMTPDraftEngine)
-    engine._ring_confirmation = False
     engine._cancelled_ids = set()
-    engine._unconfirmed_direct = {}
     return engine
 
 

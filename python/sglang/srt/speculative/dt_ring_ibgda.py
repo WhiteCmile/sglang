@@ -17,7 +17,7 @@ sees the same environment and method, and NVSHMEM's collective init needs
 them all.  With no team a deployment starts on today's path and one log
 line names why: no Target-Draft pair crosses hosts or the hosts cannot be
 given equal PE counts (dt_launcher.topology.ibgda_team_env prints it);
-``DT_RING_CONFIRMATION=1``, or a method other than DFlash (``join``); a
+a method other than DFlash (``join``); a
 cross-host process outside ``DT_IBGDA_TEAM`` (``check_cross_host``).  The
 heap placement needs neither ``/dev/gdrdrv`` (NVSHMEM's GDRCopy is off) nor
 an InfiniBand device on a process without a cross-host pair (the HCA is
@@ -54,7 +54,6 @@ from collections import deque
 from pathlib import Path
 
 import numpy as np
-from dt_protocol import ring_confirmation_enabled
 
 from sglang.srt.speculative.dt_direct_ring import (
     ENTRY_BYTES,
@@ -276,12 +275,6 @@ def join(
     """
 
     if not is_member(instance_id):
-        return None
-    if ring_confirmation_enabled():
-        # push_k re-bases an IBGDA record's rows onto the Draft's landing
-        # quota, so the Target-pool range a Coordinator confirmation names
-        # can never match it (_ring_record_task_matches).
-        _fall_back(instance_id, "DT_RING_CONFIRMATION=1")
         return None
     if not dflash:
         # The IBGDA ring carries kernel-published waves, which only DFlash
