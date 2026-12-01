@@ -423,8 +423,6 @@ def _sender_lib() -> ctypes.CDLL:
 
 def _cuda_driver() -> ctypes.CDLL:
     driver = ctypes.CDLL("libcuda.so.1")
-    driver.cuLaunchHostFunc.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    driver.cuLaunchHostFunc.restype = ctypes.c_int
     driver.cuFlushGPUDirectRDMAWrites.argtypes = [ctypes.c_int, ctypes.c_int]
     driver.cuFlushGPUDirectRDMAWrites.restype = ctypes.c_int
     driver.cuDeviceGetPCIBusId.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
@@ -432,17 +430,16 @@ def _cuda_driver() -> ctypes.CDLL:
     return driver
 
 
-_HOST_POST: tuple | None = None
+_HOST_POST: ctypes.c_void_p | None = None
 
 
-def _host_post() -> tuple:
-    """(cuLaunchHostFunc, the native post as a CUhostFn), resolved once."""
+def _host_post() -> ctypes.c_void_p:
+    """The native post as a CUhostFn pointer, resolved once."""
 
     global _HOST_POST
     if _HOST_POST is None:
-        _HOST_POST = (
-            _cuda_driver().cuLaunchHostFunc,
-            ctypes.c_void_p(ctypes.cast(_lib().dt_rdma_post_candidates, ctypes.c_void_p).value),
+        _HOST_POST = ctypes.c_void_p(
+            ctypes.cast(_lib().dt_rdma_post_candidates, ctypes.c_void_p).value
         )
     return _HOST_POST
 
@@ -1795,10 +1792,11 @@ class CandidateGroup:
 class CandidatePost:
     """The native post of one submit's candidate groups (several Targets).
 
-    ``launch`` runs it from a CUDA host function stream-ordered after
-    everything already enqueued (the mirror-row copies); ``post`` runs it at
-    once, for groups that depend on no GPU work (tombstones).  The list
-    buffer must outlive the host function, so the groups keep it."""
+    ``host_call`` hands the CUDA host function to the publish worker, which
+    runs it stream-ordered after everything already enqueued (the mirror-row
+    copies); ``post`` runs it at once, for groups that depend on no GPU work
+    (tombstones).  The list buffer must outlive the host function, so the
+    groups keep it."""
 
     def __init__(self, groups: list[CandidateGroup]) -> None:
         self.groups = [group for group in groups if group.error is None]
@@ -1809,20 +1807,6 @@ class CandidatePost:
         for group in self.groups:
             group.post_list = self._list
 
-    def launch(self, stream: torch.cuda.Stream) -> None:
-        if not self.groups:
-            return
-        launch_host_func, post_fn = _host_post()
-        rc = launch_host_func(
-            ctypes.c_void_p(stream.cuda_stream),
-            post_fn,
-            ctypes.c_void_p(self._list.ctypes.data),
-        )
-        if rc != 0:
-            error = RdmaTransportError(f"cuLaunchHostFunc failed ({rc})")
-            for group in self.groups:
-                group.pusher._fail(error)
-
     def post(self) -> None:
         if self.groups:
             _lib().dt_rdma_post_candidates(ctypes.c_void_p(self._list.ctypes.data))
@@ -1832,7 +1816,7 @@ class CandidatePost:
         launch on a stream (issue #244); (0, 0) when no group is live."""
         if not self.groups:
             return 0, 0
-        return _host_post()[1].value, self._list.ctypes.data
+        return _host_post().value, self._list.ctypes.data
 
 
 class DraftRdmaPusher:

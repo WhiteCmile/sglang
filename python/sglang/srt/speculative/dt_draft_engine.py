@@ -3066,10 +3066,6 @@ class FlashMTPDraftEngine:
                         self._wake, self._ring_worker
                     )
                 )
-                if self._send_loop_worker is None:
-                    raise RuntimeError(
-                        "DT_DRAFT_SEND_LOOP=1 requires DT_PUBLISH_WORKER=1"
-                    )
                 self._push_done_worker = self._send_loop_worker
         return self._ring_worker
 

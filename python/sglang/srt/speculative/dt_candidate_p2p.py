@@ -107,9 +107,7 @@ PRODUCER_TAG_WORD = 5
 PUSH_COMPLETION_RECORD = os.environ.get("DT_PUSH_COMPLETION_RECORD", "1") == "1"
 # Issue #244: issue each push's stream work (copies, publish words, the
 # cross-host post, the completion record) from a native worker thread
-# instead of the Draft scheduler thread.  On by default (owner Q17);
-# DT_PUBLISH_WORKER=0 issues them inline on the scheduler thread.
-PUBLISH_WORKER = os.environ.get("DT_PUBLISH_WORKER", "1") == "1"
+# instead of the Draft scheduler thread (owner Q17).
 # Publication selectors for one pushed row: which host record the row's
 # memop sequence writes after the five reservation metadata words.
 _RECORD_KIND_COMPLETION = 1
@@ -2432,7 +2430,7 @@ class CandidatePush:
     candidate_bytes: int
     cold_mapping_count: int
     start_event: torch.cuda.Event | None = None
-    # Publish-worker ticket (0: issued inline); joins the worker's probe stamps.
+    # Publish-worker ticket (0: not gated on the worker); joins its probe stamps.
     ticket: int = 0
 
 
@@ -2570,12 +2568,8 @@ class DraftCandidatePushTransport:
         # Completed candidates are pushed here rather than on the compute
         # stream, where they would queue behind the next Draft batch.
         self.push_stream = torch.cuda.Stream(device=self.device)
-        self._publish_worker = (
-            _PublishWorker(
-                device_index=self.device_index, priority=self.push_stream.priority
-            )
-            if PUBLISH_WORKER
-            else None
+        self._publish_worker = _PublishWorker(
+            device_index=self.device_index, priority=self.push_stream.priority
         )
         # Cross-host pushes (issue #223): one GPUDirect push leg per remote
         # Target, connected at its first push; a failed connect fails that
@@ -2802,22 +2796,6 @@ class DraftCandidatePushTransport:
                 ):
                     words += (record_address + byte_offset, value)
         return words
-
-    def _publish_batch_memops(self, publications, stream) -> None:
-        """Issue one batch's publish words from this thread, in order."""
-        write_value32 = self._runtime._stream_write_value32
-        if write_value32 is None:
-            raise CandidateTransportError("cuStreamWriteValue32 is unavailable")
-        check_driver = self._runtime._check_driver
-        c_stream = ctypes.c_void_p(stream.cuda_stream)
-        c_uint64 = ctypes.c_uint64
-        c_uint32 = ctypes.c_uint32
-        c_zero = ctypes.c_uint(0)
-        words = iter(self._publication_words(publications))
-        for address, value in zip(words, words):
-            rc = write_value32(c_stream, c_uint64(address), c_uint32(value), c_zero)
-            if rc:
-                check_driver(rc, "cuStreamWriteValue32")
 
     def _mapping(self, destination):
         mapped = self._registered.get(self._registration_key(destination))
@@ -3106,31 +3084,13 @@ class DraftCandidatePushTransport:
         )
         if start_event is not None:
             start_event.record(stream)
-        if getattr(self, "_publish_worker", None) is not None:
-            remote_started_ns = time.monotonic_ns()
-            groups = self._remote_groups(remote_rows) if remote_rows else []
-            cross_host_ns += time.monotonic_ns() - remote_started_ns
-            event = self._submit_to_worker(
-                stream, segments, self._publication_words(publications), groups,
-                enable_timing=start_event is not None,
-            )
-        else:
-            if segments:
-                self._runtime.copy_batch_async(tuple(segments), stream.cuda_stream)
-            if publications:
-                self._publish_batch_memops(publications, stream)
-            if remote_rows:
-                from sglang.srt.speculative.dt_rdma import CandidatePost
-
-                remote_started_ns = time.monotonic_ns()
-                groups = self._remote_groups(remote_rows)
-                CandidatePost(groups).launch(stream)
-                event = _RemotePushEvent(enable_timing=start_event is not None)
-                event.watch(groups)
-                cross_host_ns += time.monotonic_ns() - remote_started_ns
-            else:
-                event = torch.cuda.Event(enable_timing=start_event is not None)
-            event.record(stream)
+        remote_started_ns = time.monotonic_ns()
+        groups = self._remote_groups(remote_rows) if remote_rows else []
+        cross_host_ns += time.monotonic_ns() - remote_started_ns
+        event = self._submit_to_worker(
+            stream, segments, self._publication_words(publications), groups,
+            enable_timing=start_event is not None,
+        )
         lane_done_ns = time.monotonic_ns()
         self.submit_lane_ns["cross_host"] += cross_host_ns
         self.submit_lane_ns["same_host"] += lane_done_ns - lane_started_ns - cross_host_ns
@@ -3152,8 +3112,8 @@ class DraftCandidatePushTransport:
         Everything is decided here; the worker only issues it.  The event
         recorded on ``stream`` orders the job after the work already queued
         there (the candidate rows), and the job lists the copies, the publish
-        words and the cross-host post in the order the inline path issues
-        them; the worker's re-record of the event is the push's completion.
+        words and the cross-host post in that issue order; the worker's
+        re-record of the event is the push's completion.
         """
         from sglang.srt.speculative.dt_rdma import CandidatePost
 
@@ -3243,10 +3203,10 @@ class DraftCandidatePushTransport:
         if start_event is not None:
             start_event.record(stream)
         remote_rows: dict[str, list] = {}
-        worker = getattr(self, "_publish_worker", None)
         # D9: under the send loop the same-host words go to the publish
-        # worker, whose PUSH_DONE record is this push's completion.
-        via_worker = worker is not None and worker.batches_enabled
+        # worker, whose PUSH_DONE record is this push's completion; methods
+        # without a send loop still write them from this thread.
+        via_worker = self._publish_worker.batches_enabled
         words: list[int] = []
         for task in tasks:
             destination = task.candidate_destination
@@ -3309,12 +3269,9 @@ class DraftCandidatePushTransport:
 
     def enable_send_loop(self, wake, ring_worker):
         """Draft redesign D8: make the publish worker the send/completion
-        loop.  Returns its handle, or None when pushes run inline
-        (DT_PUBLISH_WORKER=0), which has no loop to extend."""
+        loop.  Returns its handle."""
 
-        worker = getattr(self, "_publish_worker", None)
-        if worker is None:
-            return None
+        worker = self._publish_worker
         worker.enable_batches(wake, ring_worker, self._producer_tag)
         return worker
 
@@ -3400,8 +3357,8 @@ class DraftCandidatePushTransport:
     def dump_native_probe(self) -> None:
         """Drain the publish worker's D0 stamps into the profile (issue #269)."""
 
-        worker = getattr(self, "_publish_worker", None)
-        if worker is not None and worker.probe is not None:
+        worker = self._publish_worker
+        if worker.probe is not None:
             worker.probe.dump()
 
     def close(self) -> None:
@@ -3412,8 +3369,7 @@ class DraftCandidatePushTransport:
         records_by_key = getattr(self, "_ready_records", {})
         # Pushes run on push_stream; their sources and mappings must outlive them.
         self.push_stream.synchronize()
-        if getattr(self, "_publish_worker", None) is not None:
-            self._publish_worker.close()
+        self._publish_worker.close()
         for records, _device_base in records_by_key.values():
             self._runtime.host_unregister(records.host_address)
             records.close(unlink=False)

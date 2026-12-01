@@ -1,6 +1,6 @@
 """CPU contract for the publish worker's completion gate (issue #244).
 
-With DT_PUBLISH_WORKER=1 the scheduler thread records a push's event on the
+The scheduler thread records a push's event on the
 submitting stream and the native worker re-records it after issuing the
 push.  Until that re-record is issued the event still answers for the first
 record, and a torch event that was never recorded (or whose record already
