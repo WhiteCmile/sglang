@@ -189,7 +189,7 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
 # DFlash stage requires the earlier ones (checked in __init__), so the
 # legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
-# DT_DRAFT_SEND_LOOP=0 DT_RING_CONFIRMATION=1.
+# DT_RING_CONFIRMATION=1.
 # Draft redesign D5 (issue #274): a native thread owns the Coordinator socket
 # (dt_control.DraftControlLoop, issue #288) and the DFlash loop's idle tail
 # waits on the native wake word (dt_wake) for the same poll interval, so a
@@ -200,7 +200,6 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # the completion poll.  It pushes the batch's landing releases to ingress
 # itself and hands the scheduler a DONE record (CUDA elapsed included) to
 # absorb.
-DRAFT_SEND_LOOP = os.environ.get("DT_DRAFT_SEND_LOOP", "1") == "1"
 # Draft redesign D10 (issue #279, design §5.1-5.2): DT_DRAFT_SCHEDULER=v2 runs
 # DFlash on a wake-driven state machine (_run_scheduler_v2) instead of run()'s
 # staged loop: the depth gate reads frozen_seq - done_seq, and with one batch
@@ -1359,22 +1358,14 @@ class FlashMTPDraftEngine:
         # Draft redesign D8: the send loop extends the publish worker, hands
         # its DONE wake to the control loop's wake word, and produces the
         # landing releases the native ingress consumes.
-        self._send_loop = DRAFT_SEND_LOOP and self._is_dflash
-        if self._send_loop and not (
-            self._native_ingress
-            and self.candidate_transport == "cuda-ipc"
-        ):
-            raise ValueError(
-                "DT_DRAFT_SEND_LOOP=1 requires native ingress and the "
-                "cuda-ipc candidate transport"
-            )
+        self._send_loop = self._is_dflash
+        if self._send_loop and self.candidate_transport != "cuda-ipc":
+            raise ValueError("DFlash requires the cuda-ipc candidate transport")
         # Draft redesign D10: the v2 scheduler gates on the send loop's
         # done_seq, waits on its DONE wake, and times its late freeze with
         # the G(n)/C(n) estimator (always on under the flag).
         self._scheduler_v2 = DRAFT_SCHEDULER_V2 and self._is_dflash
         if self._scheduler_v2:
-            if not self._send_loop:
-                raise ValueError("DT_DRAFT_SCHEDULER=v2 requires DT_DRAFT_SEND_LOOP=1")
             if self._batch_estimator is None:
                 self._batch_estimator = DraftBatchEstimator()
         # The publish worker once it is the send loop (None until the ring
@@ -3507,12 +3498,6 @@ class FlashMTPDraftEngine:
         if worker is None:
             return
         worker.check()
-        if self._send_loop_worker is None:
-            # With the send loop the fence is a descriptor: its DONE record
-            # retires the event in ABSORB instead.
-            fenced = self._ready_release_fenced
-            while fenced and fenced[0][0].query():
-                self._release_ready_rows(fenced.popleft()[1])
         for endpoint in self._ring_endpoints.values():
             if not endpoint.attached:
                 self._attach_direct_ring(worker, endpoint)
@@ -4373,27 +4358,20 @@ class FlashMTPDraftEngine:
 
         Under the D8 send loop the fence is a release-only descriptor, so
         every landing release reaches ingress from the one producer thread
-        the queue allows (§4.3); otherwise the scheduler pushes them itself,
-        and polls the fence events in DRAIN."""
+        the queue allows (§4.3)."""
 
         worker = self._ring_worker
         if fence_seqs and worker is not None:
-            if self._send_loop_worker is not None:
-                releases = self._resolve_ready_releases(keys)
-                if not releases:
-                    return  # these records still have live rows
-                self._wait_ready_copies(fence_seqs)
-                event = torch.cuda.Event()
-                event.record(torch.cuda.current_stream(self.device))
-                # Keep the event alive until its seq-0 DONE record proves the
-                # send loop is done with it (ABSORB pops this entry then).
-                self._ready_release_fenced.append((event, ()))
-                self._submit_batch_descriptor(0, event, releases)
-                return
+            releases = self._resolve_ready_releases(keys)
+            if not releases:
+                return  # these records still have live rows
             self._wait_ready_copies(fence_seqs)
             event = torch.cuda.Event()
             event.record(torch.cuda.current_stream(self.device))
-            self._ready_release_fenced.append((event, tuple(keys)))
+            # Keep the event alive until its seq-0 DONE record proves the
+            # send loop is done with it (ABSORB pops this entry then).
+            self._ready_release_fenced.append((event, ()))
+            self._submit_batch_descriptor(0, event, releases)
             return
         for k, gen in self._resolve_ready_releases(keys):
             if worker is not None:  # shutdown: the worker already drained
@@ -4885,13 +4863,10 @@ class FlashMTPDraftEngine:
                         item.task.draft_kv_handle for item in completion.pending
                     )
                     raise
-                if self._send_loop:
-                    # The send loop observes the done event and records it;
-                    # this turn absorbs whatever has arrived, and the outer
-                    # loop comes back until the deque is empty.
-                    self._absorb_dflash_done()
-                else:
-                    self._poll_dflash_completions()
+                # The send loop observes the done event and records it;
+                # this turn absorbs whatever has arrived, and the outer
+                # loop comes back until the deque is empty.
+                self._absorb_dflash_done()
                 self._raise_if_fatal_gpu_quarantine(
                     "shutdown DFlash completion drain"
                 )
@@ -8076,61 +8051,56 @@ class FlashMTPDraftEngine:
         if self._slot_decouple:
             # A failed launch is quiesced (or fatal) and keeps its sequence.
             self._dflash_batch_seq = batch_seq + 1
-        if self._send_loop:
-            if self._send_loop_worker is None:
-                # The loop starts with the ring worker, at the first Target
-                # registration; no batch exists before one.
-                raise RuntimeError("DFLASH batch submitted before the send loop")
-            # HAND-OFF (design §5.1): frozen_seq is batch_seq + 1, and the
-            # send loop pushes this batch's landing releases once its GPU
-            # work is done, and its late and cross-host rows (D9).  The batch
-            # is registered and launched: if the hand-off fails there is no
-            # watcher for GPU work that is already running, so this is fatal
-            # and nothing it touched may be reused.
-            try:
-                releases = self._resolve_ready_releases(completion.ready_rows)
-                completion.ready_rows = ()
-                if marks is not None:
-                    marks["handoff_releases"] = time.monotonic_ns()
-                push, push_tasks, prequeue = (), proposal_tasks, None
-                if copy_stream is None and proposal_tasks and candidates is not None:
-                    push, push_tasks, prequeue = self._hand_off_pushes(
-                        batch_seq + 1, proposal_tasks, candidates
-                    )
-                if marks is not None:
-                    marks["handoff_classify"] = time.monotonic_ns()
-                self._submit_batch_descriptor(
-                    batch_seq + 1,
-                    completion.completion_event,
-                    releases,
-                    timing=(
-                        materialize_start.cuda_event,
-                        materialize_done.cuda_event,
-                        proposal_done.cuda_event,
-                    ),
-                    push=push,
-                )
-                if marks is not None:
-                    marks["handoff_descriptor"] = time.monotonic_ns()
-            except Exception as exc:
-                self._pending_dflash_completions.remove(completion)
-                self._quarantined_dflash_completions.append(completion)
-                self._quarantined_feature_draft_handles.update(
-                    item.task.draft_kv_handle for item in completion.pending
-                )
-                exc.resources_quiescent = False
-                self._enter_fatal_gpu_quarantine("DFLASH batch hand-off failed")
-                raise
-            if prequeue:
-                self._queue_early_candidate_push(
-                    push_tasks, candidates, completion.completion_event, prequeue
+        if self._send_loop_worker is None:
+            # The loop starts with the ring worker, at the first Target
+            # registration; no batch exists before one.
+            raise RuntimeError("DFLASH batch submitted before the send loop")
+        # HAND-OFF (design §5.1): frozen_seq is batch_seq + 1, and the
+        # send loop pushes this batch's landing releases once its GPU
+        # work is done, and its late and cross-host rows (D9).  The batch
+        # is registered and launched: if the hand-off fails there is no
+        # watcher for GPU work that is already running, so this is fatal
+        # and nothing it touched may be reused.
+        try:
+            releases = self._resolve_ready_releases(completion.ready_rows)
+            completion.ready_rows = ()
+            if marks is not None:
+                marks["handoff_releases"] = time.monotonic_ns()
+            push, push_tasks, prequeue = (), proposal_tasks, None
+            if copy_stream is None and proposal_tasks and candidates is not None:
+                push, push_tasks, prequeue = self._hand_off_pushes(
+                    batch_seq + 1, proposal_tasks, candidates
                 )
             if marks is not None:
-                marks["handoff_prequeue"] = time.monotonic_ns()
-        elif copy_stream is None and proposal_tasks:
-            self._queue_early_candidate_push(
-                proposal_tasks, candidates, completion.completion_event
+                marks["handoff_classify"] = time.monotonic_ns()
+            self._submit_batch_descriptor(
+                batch_seq + 1,
+                completion.completion_event,
+                releases,
+                timing=(
+                    materialize_start.cuda_event,
+                    materialize_done.cuda_event,
+                    proposal_done.cuda_event,
+                ),
+                push=push,
             )
+            if marks is not None:
+                marks["handoff_descriptor"] = time.monotonic_ns()
+        except Exception as exc:
+            self._pending_dflash_completions.remove(completion)
+            self._quarantined_dflash_completions.append(completion)
+            self._quarantined_feature_draft_handles.update(
+                item.task.draft_kv_handle for item in completion.pending
+            )
+            exc.resources_quiescent = False
+            self._enter_fatal_gpu_quarantine("DFLASH batch hand-off failed")
+            raise
+        if prequeue:
+            self._queue_early_candidate_push(
+                push_tasks, candidates, completion.completion_event, prequeue
+            )
+        if marks is not None:
+            marks["handoff_prequeue"] = time.monotonic_ns()
         stage_ns = self._loop_stage_ns
         stage_ns["submit_task_prepare"] += tasks_prepared_ns - launch_started_ns
         stage_ns["submit_metadata"] += proposal_metadata_ready_ns - tasks_prepared_ns

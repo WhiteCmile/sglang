@@ -30,8 +30,8 @@
 // reached through the driver API (dlopen); the library links only libdl and
 // pthread.
 //
-// Send/completion loop (Draft redesign D8, issue #277, design 7.1-7.2,
-// DT_DRAFT_SEND_LOOP=1).  The same ring also carries *batch descriptors*:
+// Send/completion loop (Draft redesign D8, issue #277, design 7.1-7.2).
+// The same ring also carries *batch descriptors*:
 // the scheduler hands one over per submitted compute batch (and one per
 // fenced landing release), and this thread watches their completion events
 // in FIFO order -- they are recorded on the one compute stream, so the

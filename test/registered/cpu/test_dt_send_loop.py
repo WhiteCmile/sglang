@@ -1,4 +1,4 @@
-"""CPU contracts of the Draft send/completion loop (DT_DRAFT_SEND_LOOP, D8).
+"""CPU contracts of the Draft send/completion loop (D8).
 
 The per-PR GPU gate runs the default mode, so these pin the two hand-over
 rules nothing else checks, and that the native loop cannot exercise without

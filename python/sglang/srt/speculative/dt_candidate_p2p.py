@@ -236,7 +236,7 @@ class _PublishWorker:
     post, event re-record) in FIFO order.  The scheduler thread is its only
     producer; every decision is made before the handoff.
 
-    Under DT_DRAFT_SEND_LOOP (D8) the same thread is also the send/completion
+    Under the D8 send loop the same thread is also the send/completion
     loop: ``enable_batches`` gives it the scheduler's wake word and the
     ingress landing-release queue, and ``submit_batch`` hands it one
     descriptor per compute batch, whose GPU done it turns into a DONE record

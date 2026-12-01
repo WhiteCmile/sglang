@@ -1,6 +1,6 @@
 """CPU contract of the D9 send loop's native publication words (issue #278).
 
-Under DT_DRAFT_SEND_LOOP the send loop pushes a late same-host row itself at
+Under the D8 send loop the send loop pushes a late same-host row itself at
 the batch's GPU done: it builds the row's metadata and completion-record
 words natively (csrc/dt_publish_worker.cpp ``publication_words``), a port of
 ``DraftCandidatePushTransport._publication_words``, which still publishes
