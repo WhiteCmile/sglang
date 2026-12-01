@@ -185,11 +185,6 @@ def _select_candidate_rows(rows: torch.Tensor, indices: list[int]) -> torch.Tens
     index = index_cpu.to(rows.device, non_blocking=True)
     return rows.index_select(0, index)
 DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
-# Draft redesign D11 (issue #280): the redesign switches below and D3/D4's
-# DT_RING_CONFIRMATION (dt_protocol) default to the new path.  Each later
-# DFlash stage requires the earlier ones (checked in __init__), so the
-# legacy loop is selected by setting them back together: DT_DRAFT_SCHEDULER=
-# DT_RING_CONFIRMATION=1.
 # Draft redesign D5 (issue #274): a native thread owns the Coordinator socket
 # (dt_control.DraftControlLoop, issue #288) and the DFlash loop's idle tail
 # waits on the native wake word (dt_wake) for the same poll interval, so a
@@ -200,13 +195,12 @@ DIRECT_RING = os.environ.get("DT_DIRECT_RING", "1") == "1"
 # the completion poll.  It pushes the batch's landing releases to ingress
 # itself and hands the scheduler a DONE record (CUDA elapsed included) to
 # absorb.
-# Draft redesign D10 (issue #279, design §5.1-5.2): DT_DRAFT_SCHEDULER=v2 runs
-# DFlash on a wake-driven state machine (_run_scheduler_v2) instead of run()'s
-# staged loop: the depth gate reads frozen_seq - done_seq, and with one batch
-# in flight the next one freezes late, when the running batch's estimated GPU
-# end minus the estimated CPU work of the next is reached.  Other methods keep
-# run().
-DRAFT_SCHEDULER_V2 = os.environ.get("DT_DRAFT_SCHEDULER", "v2") == "v2"
+# Draft redesign D10 (issue #279, design §5.1-5.2): DFlash runs on a
+# wake-driven state machine (_run_scheduler_v2) instead of run()'s staged
+# loop: the depth gate reads frozen_seq - done_seq, and with one batch in
+# flight the next one freezes late, when the running batch's estimated GPU
+# end minus the estimated CPU work of the next is reached.  Other methods
+# keep run().
 # Subtracted from the late-freeze deadline (design §5.2; 0 as the Target's).
 DRAFT_LATE_FREEZE_MARGIN_NS = (
     int(os.environ.get("DT_DRAFT_LATE_FREEZE_MARGIN_US", "0")) * 1000
@@ -995,8 +989,8 @@ class FlashMTPDraftEngine:
     # queue (design §5.1 DRAIN/FREEZE), not from mailbox takes.
     _native_ingress = False
     _ready_pending = ()
-    # DT_DRAFT_SCHEDULER=v2 (DFlash only, D10): the GPU done stamp of the
-    # last absorbed DONE record, and this pass's wait (profile stamps).
+    # D10 (DFlash only): the GPU done stamp of the last absorbed DONE
+    # record, and this pass's wait (profile stamps).
     _scheduler_v2 = False
     _dflash_last_done_ns = 0
     _scheduler_wait_ns = (0, 0)
@@ -1364,7 +1358,7 @@ class FlashMTPDraftEngine:
         # Draft redesign D10: the v2 scheduler gates on the send loop's
         # done_seq, waits on its DONE wake, and times its late freeze with
         # the G(n)/C(n) estimator (always on under the flag).
-        self._scheduler_v2 = DRAFT_SCHEDULER_V2 and self._is_dflash
+        self._scheduler_v2 = self._is_dflash
         if self._scheduler_v2:
             if self._batch_estimator is None:
                 self._batch_estimator = DraftBatchEstimator()
@@ -2560,14 +2554,6 @@ class FlashMTPDraftEngine:
             # Read before draining: a set after this read ends the idle wait.
             wake_epoch = wake.epoch() if wake is not None else 0
             self._loop_stage("poll_messages", self._poll_messages)
-            if self._send_loop:
-                # ABSORB before the drain and the gate (design §5.1): a batch
-                # the send loop finished stops counting here, not after this
-                # turn's submit.
-                self._absorb_dflash_done()
-                # D9: push completions arrive as PUSH_DONE records, so no
-                # push event is polled on this path.
-                self._absorb_push_done()
             if self._candidate_push_transport is not None:
                 self._loop_stage("push_progress", self._push_transport_progress)
             if self._stop:
@@ -2629,9 +2615,6 @@ class FlashMTPDraftEngine:
                 self._loop_stage("poll_eagle3", self._poll_eagle3_completions)
             if self._uses_direct_gpu_source:
                 self._loop_stage("poll_flashmtp", self._poll_flashmtp_completions)
-                if self._is_feature_backed and not self._send_loop:
-                    # Split internally into dflash_query/publish/retire.
-                    self._poll_dflash_completions()
             if self._pending_candidate_pushes and self._push_done_worker is None:
                 self._loop_stage("poll_candidate_pushes", self._poll_candidate_pushes)
             if rings:
@@ -2653,8 +2636,7 @@ class FlashMTPDraftEngine:
                 and not self._ready_pending
             ):
                 if (
-                    (self._pending_dflash_completions and not self._send_loop)
-                    or self._pending_eagle3_completions
+                    self._pending_eagle3_completions
                     or self._pending_flashmtp_completions
                     or (self._pending_candidate_pushes and self._push_done_worker is None)
                 ):
@@ -2693,8 +2675,6 @@ class FlashMTPDraftEngine:
           pulls, cross-host CQs, held pushes).
         """
 
-        if not self._uses_direct_gpu_source:
-            raise RuntimeError("DT_DRAFT_SCHEDULER=v2 requires the direct GPU source")
         wake = self._wake
         while not self._stop:
             iter_started_ns = time.monotonic_ns()
@@ -8810,67 +8790,6 @@ class FlashMTPDraftEngine:
             **estimate,
         )
 
-    def _poll_dflash_completions(self) -> None:
-        if self._fatal_gpu_quarantine_active():
-            return
-        capacity_changed = False
-        while self._pending_dflash_completions:
-            stage_started_ns = time.monotonic_ns()
-            completion = self._pending_dflash_completions[0]
-            try:
-                ready = completion.completion_event.query()
-            except Exception as exc:
-                # Leave the completion in place: it owns the staging slot and
-                # every touched Draft-KV row until CUDA context teardown.  A
-                # failed event query cannot prove that proposal/materialization
-                # writes have stopped, so neither shutdown nor another poll may
-                # touch this completion again.
-                tasks = [item.task for item in completion.pending]
-                self._quarantined_feature_draft_handles.update(
-                    task.draft_kv_handle for task in tasks
-                )
-                exc.resources_quiescent = False
-                logger.critical(
-                    "quarantined DFlash completion, staging, and KV after "
-                    "completion-event query failure: transfers=%s",
-                    [task.transfer_id for task in tasks],
-                    exc_info=True,
-                )
-                self._enter_fatal_gpu_quarantine(
-                    "unquiesced DFlash completion-event failure"
-                )
-                # As above, reporting is best-effort and may itself raise; the
-                # fatal latch and retained ownership must not depend on it.
-                self._publish_failures([(task, exc) for task in tasks])
-                self._publish_capacity()
-                break
-            if not ready:
-                break
-            self._pending_dflash_completions.popleft()
-            completed_ns = time.monotonic_ns()
-            gpu_materialization_ns = int(
-                completion.materialize_start_event.elapsed_time(
-                    completion.materialize_done_event
-                )
-                * 1_000_000
-            )
-            proposal_gpu_ns = int(
-                completion.materialize_done_event.elapsed_time(
-                    completion.proposal_done_event
-                )
-                * 1_000_000
-            )
-            self._retire_dflash_completion(
-                completion,
-                completed_ns=completed_ns,
-                gpu_materialization_ns=gpu_materialization_ns,
-                proposal_gpu_ns=proposal_gpu_ns,
-                stage_started_ns=stage_started_ns,
-            )
-            capacity_changed = True
-        if capacity_changed:
-            self._publish_capacity()
-
     def _retire_dflash_completion(
         self,
         completion,
@@ -8882,9 +8801,9 @@ class FlashMTPDraftEngine:
     ) -> None:
         """Retire one DFlash batch whose GPU work is done.
 
-        The Python-state bookkeeping of design §5.1 ABSORB, shared by the
-        legacy completion-event poll and the D8 send loop, which observes
-        the GPU done natively and passes its stamp and CUDA elapsed in.
+        The Python-state bookkeeping of design §5.1 ABSORB; the D8 send
+        loop observes the GPU done natively and passes its stamp and CUDA
+        elapsed in.
         """
 
         tasks = [item.task for item in completion.pending]

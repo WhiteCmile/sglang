@@ -14,7 +14,7 @@ a GPU (design §4.3, §5.1, §7.2):
   depth gate open at the GPU done rather than after the retire work.  Phase
   one has already popped every batch by then, so a failure record must
   quarantine the batches behind it too: nothing else still holds them;
-- under DT_DRAFT_SCHEDULER=v2 (D10) the gate counts frozen_seq - done_seq
+- under the D10 v2 scheduler the gate counts frozen_seq - done_seq
   and absorbs a batch done since ABSORB before FREEZE, and the late freeze
   waits for the running batch's GPU start + G - C (design §5.2).
 """
@@ -202,7 +202,7 @@ def _gate_engine(done_seq, frozen_seq, batches, last_done_ns=0):
 
 
 def test_v2_gate_counts_in_flight_by_done_seq_and_absorbs_before_a_freeze():
-    """DT_DRAFT_SCHEDULER=v2 (D10): in-flight is frozen_seq - done_seq.  A
+    """D10: in-flight is frozen_seq - done_seq.  A
     batch the send loop finished since ABSORB still sits in the deque; the
     gate must absorb it before letting FREEZE run, or FREEZE sees its owners
     as busy and the launch finds its per-batch scratch still owned."""
