@@ -13,7 +13,7 @@ pairs are bootstrapped over:
 - ``rdma_ready`` / ``rdma_ready_resp``: the Draft's hidden-pull queue pair is
   ready to receive; the Target starts ready records and returns the slots
   already ready.
-- ``ibgda_uid`` / ``ibgda_uid_resp`` (DT_TARGET_REMOTE_IBGDA=1, issue #376):
+- ``ibgda_uid`` / ``ibgda_uid_resp`` (issue #376):
   the payload is the NVSHMEM team's unique id.  The team's PE 0 (a Draft)
   deposits it at every team Target; the response carries the id the Target
   holds (empty until deposited), which is how the other members get it.

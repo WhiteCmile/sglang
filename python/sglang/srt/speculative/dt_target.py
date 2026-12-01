@@ -8020,7 +8020,7 @@ class DTTargetController:
         )
         if writer.is_remote:
             # A cross-host pair publishes kernel records only over its IBGDA
-            # ring (issue #376, DT_TARGET_REMOTE_IBGDA); otherwise its
+            # ring (issue #376); otherwise its
             # waves take per-round records on the verbs ring (#182).
             from sglang.srt.speculative import dt_ring_ibgda
 

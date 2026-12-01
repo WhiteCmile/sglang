@@ -1,4 +1,4 @@
-// DT cross-host Target -> Draft push over NVSHMEM IBGDA (DT_TARGET_REMOTE_IBGDA=1).
+// DT cross-host Target -> Draft push over NVSHMEM IBGDA.
 //
 // The NVSHMEM team (every Draft and Target export rank with a cross-host
 // pair) is fixed at launch and bootstrapped by UID: PE 0 creates the unique

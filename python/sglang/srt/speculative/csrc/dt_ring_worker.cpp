@@ -30,7 +30,7 @@
 // Verbs are reached through dt_rdma_verbs.cpp's entry points, passed in at
 // attach; this library still links no RDMA library.
 //
-// IBGDA rings (issue #376, DT_TARGET_REMOTE_IBGDA=1) are cross-host rings
+// IBGDA rings (issue #376) are cross-host rings
 // served like same-host v2 rings: the Target's push kernel puts the record
 // (seq word as the NVSHMEM signal) into host memory this worker polls and
 // the committed rows into the ring's landing quota, also host memory, which

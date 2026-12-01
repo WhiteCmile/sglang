@@ -1,7 +1,6 @@
 """Cross-host Target -> Draft push over NVSHMEM IBGDA (issue #376).
 
-``DT_TARGET_REMOTE_IBGDA`` (default 1, issue #385; ``=0`` turns it off):
-after a cross-host verify wave the Target's publish kernel
+After a cross-host verify wave the Target's publish kernel
 (``csrc/dt_ring_ibgda.cu``) puts the committed hidden rows and the
 4096-byte v2 record straight into the owner Draft's memory from
 the verify stream; the Draft's ring worker polls the record's seq word (the
@@ -89,7 +88,6 @@ from sglang.srt.speculative.dt_direct_ring import (
 
 logger = logging.getLogger(__name__)
 
-REMOTE_IBGDA = os.environ.get("DT_TARGET_REMOTE_IBGDA", "1") == "1"
 # Landing quota per (Target, Draft) pair, a FIFO byte ring of packed rows.
 QUOTA_BYTES = 64 << 20
 _CREDIT_PAGE = mmap.PAGESIZE
@@ -145,9 +143,9 @@ def _team_spec() -> list[tuple[str, str]]:
 
 
 def is_member(instance_id: str) -> bool:
-    """Whether the launcher lists this process in the team (flag on)."""
+    """Whether the launcher lists this process in the team."""
 
-    return REMOTE_IBGDA and any(name == instance_id for name, _ in _team_spec())
+    return any(name == instance_id for name, _ in _team_spec())
 
 
 _FELL_BACK = False
@@ -168,7 +166,7 @@ def _fall_back(instance_id: str, reason: str) -> None:
 def check_cross_host(instance_id: str) -> None:
     """A process with a cross-host pair: fall back when it is not a member."""
 
-    if REMOTE_IBGDA and not is_member(instance_id):
+    if not is_member(instance_id):
         _fall_back(
             instance_id,
             "not in DT_IBGDA_TEAM (dt_launcher prints why it formed no team)",
