@@ -12025,16 +12025,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-id", type=int, default=0)
     parser.add_argument("--nccl-port", type=int, required=True)
     parser.add_argument("--max-pending-tasks", type=int, required=True)
-    parser.add_argument("--max-batch-size", type=int, default=64)
+    parser.add_argument("--max-batch-size", type=int, required=True)
     parser.add_argument("--disable-continuous-batching", action="store_true")
     parser.add_argument("--result-slot-count", type=int, required=True)
     parser.add_argument(
         "--candidate-transport",
         choices=("mmap", "cuda-ipc"),
-        default="mmap",
+        required=True,
     )
-    parser.add_argument("--data-dir", default="/dev/shm")
-    parser.add_argument("--mem-fraction-static", type=float, default=0.85)
+    parser.add_argument("--data-dir", required=True)
+    parser.add_argument("--mem-fraction-static", type=float, required=True)
     parser.add_argument("--registration-timeout-s", type=float, default=10.0)
     parser.add_argument("--disable-cuda-graph", action="store_true")
     parser.add_argument("--enable-deterministic-inference", action="store_true")
